@@ -1,0 +1,171 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Bundled prebuilt wrapper service launcher (amd.exe serve) for Apple Music Wine Engine AIO.
+# Runs strictly against the bundled Wine runtime and prebuilt LGPL engine artifacts.
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=amd-env.sh
+. "$ROOT/bin/amd-env.sh"
+
+SETUP_BIN="${AM_SETUP_BIN:-$BUNDLE_ROOT/bin/aio-setup}"
+
+record_startup() {
+    [ -x "$SETUP_BIN" ] || return 0
+    "$SETUP_BIN" record-startup "$@" >/dev/null 2>&1 || true
+}
+
+maybe_launch_recovery() {
+    [ "${AM_NO_RECOVERY_UI:-0}" != 1 ] || return 0
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
+    _app_bin="$BUNDLE_ROOT/../apple-music-wine-engine-aio.bin"
+    _setup_ui="$BUNDLE_ROOT/setup-ui"
+    [ -x "$_app_bin" ] && [ -d "$_setup_ui" ] || return 0
+
+    mkdir -p "$AM_CACHE_DIR"
+    _stamp="$AM_CACHE_DIR/.last-recover-ui"
+    _now="$(date +%s 2>/dev/null || echo 0)"
+    _prev="$(cat "$_stamp" 2>/dev/null || echo 0)"
+    if [ "$_now" -gt 0 ] && [ $((_now - _prev)) -lt 120 ]; then
+        return 0
+    fi
+    printf '%s\n' "$_now" >"$_stamp" 2>/dev/null || true
+
+    # Close fd 9 so the recovery window never inherits amd.lock.
+    if [ -n "${AM_ELECTRON_WRAPPER:-}" ]; then
+        # shellcheck disable=SC2086
+        AM_SETUP_MODE=recover "$AM_ELECTRON_WRAPPER" "$_app_bin" ${AM_ELECTRON_EXTRA_FLAGS:-} \
+            --user-data-dir="$AM_CACHE_DIR/setup-profile" \
+            </dev/null >/dev/null 2>&1 9>&- &
+    else
+        # shellcheck disable=SC2086
+        AM_SETUP_MODE=recover "$_app_bin" ${AM_ELECTRON_EXTRA_FLAGS:-} \
+            --user-data-dir="$AM_CACHE_DIR/setup-profile" \
+            </dev/null >/dev/null 2>&1 9>&- &
+    fi
+}
+
+classify_failure() {
+    _rc="$1"
+    _log="$2"
+    if [ -f "$_log" ] && grep -q 'SERVE cannot start the server on port' "$_log" 2>/dev/null; then
+        FAIL_REASON="port_busy"
+        FAIL_DETAIL="Another process is already listening on the local engine port."
+    elif [ "$_rc" = 4 ] || { [ -f "$_log" ] && grep -q 'SERVE no working agent' "$_log" 2>/dev/null; }; then
+        FAIL_REASON="agent_timeout"
+        FAIL_DETAIL="AMPLibraryAgent did not become ready within 30 seconds (exit code $_rc)."
+    else
+        FAIL_REASON="wine_start_failed"
+        FAIL_DETAIL="The Wine audio engine exited with code $_rc before reaching ready state."
+    fi
+}
+
+set -e
+if [ ! -f "$APPDIR/AMPLibraryAgent.exe" ]; then
+    record_startup --state failed --attempt 1 --max-attempts 1 --exit-code 1 \
+        --reason prefix_missing \
+        --detail "Apple Music prefix is not initialized ($APPDIR missing)."
+    maybe_launch_recovery
+    am_need_app
+fi
+
+if ! am_lock 30 && ! am_unstick; then
+    record_startup --state failed --attempt 1 --max-attempts 1 --exit-code 1 \
+        --reason lock_busy \
+        --detail "Another Apple Music engine instance is holding the prefix lock."
+    maybe_launch_recovery
+    echo "error: another amd instance is running in $AM_PREFIX" >&2
+    exit 1
+fi
+am_clean_session
+am_install amd.exe
+am_rotate_log amd
+
+cd "$APPDIR"
+unset AM_OSLOG_ARGS AM_DIALOG_AUTO AM_TEST_USER AM_TEST_PASS
+
+WIN_USER="${USER:-$(id -un)}"
+WRAPPER_STATE="$WINEPREFIX/drive_c/users/$WIN_USER/AppData/Local/AppleMusicWrapper"
+mkdir -p "$WRAPPER_STATE"
+
+if [ "${AM_AUDIO_TRACK_NAME:-1}" != 0 ] && [ -f "$ENGINE_DIR/lib/libampulse.so" ]; then
+    export LD_PRELOAD="$ENGINE_DIR/lib/libampulse.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    export AM_MEDIA_NAME_FILE="$WRAPPER_STATE/media-name"
+fi
+
+# Resolve PipeWire dynamic sample-rate switching via aio-setup.
+RESOLVED_MIX_SWITCH="${AM_MIX_RATE_SWITCH:-}"
+if [ -x "$SETUP_BIN" ]; then
+    _rt_env="$("$SETUP_BIN" runtime-env 2>/dev/null || true)"
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            AM_RESOLVED_MIX_RATE_SWITCH) RESOLVED_MIX_SWITCH="$_v" ;;
+        esac
+    done <<EOF
+$_rt_env
+EOF
+fi
+
+# Upstream wine-engine (5c9742b+) provides native per-track switching via AM_AUDIO_RATE=track
+# (ampkg/audio_rate.c) and fixed output rates via AM_AUDIO_RATE=<Hz> (libampulse.so). Preserve
+# explicit user AM_AUDIO_RATE overrides (0 disables); otherwise map Auto/On/Off settings to
+# AM_AUDIO_RATE=track or unset.
+unset AM_MIX_RATE_FILE AM_ALLOWED_RATES
+if [ -n "${AM_AUDIO_RATE:-}" ]; then
+    if [ "$AM_AUDIO_RATE" = "0" ]; then
+        unset AM_AUDIO_RATE
+    else
+        export AM_AUDIO_RATE
+    fi
+elif [ "${RESOLVED_MIX_SWITCH:-0}" = 1 ]; then
+    export AM_AUDIO_RATE=track
+else
+    unset AM_AUDIO_RATE
+fi
+
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-100}"
+
+set +e
+tries=1
+served=0
+while :; do
+    if [ "$tries" -eq 1 ]; then
+        record_startup --state starting --attempt 1 --max-attempts 3 --exit-code 0 \
+            --reason "" --detail "Starting lossless audio engine"
+    fi
+    env AM_ACCEPT_WELCOME=1 WINEDEBUG="${AMD_WINEDEBUG:-err}" \
+        "PULSE_PROP_OVERRIDE_application.name=${AM_AUDIO_NAME:-Apple Music}" \
+        "PULSE_PROP_OVERRIDE_application.icon_name=multimedia-audio-player" \
+        "$WINE" amd.exe serve "${1:-${AM_PORT:-7654}}" >"$LOGS/amd.log" 2>&1 9>&-
+    rc=$?
+    if grep -q 'SERVE ready' "$LOGS/amd.log" 2>/dev/null; then
+        served=1
+        record_startup --clear
+        break
+    fi
+    if [ "$rc" -le 2 ] || [ "$rc" -ge 128 ] || [ "$tries" -ge 3 ] || [ -n "${AM_KEEP_WINESERVER-}" ]; then
+        break
+    fi
+    classify_failure "$rc" "$LOGS/amd.log"
+    echo "amd: amd.exe exited with $rc before it was ready; retrying ($tries/3)" >&2
+    record_startup --state retrying --attempt "$tries" --max-attempts 3 --exit-code "$rc" \
+        --reason "$FAIL_REASON" --detail "$FAIL_DETAIL" --log "$LOGS/amd.log"
+    tries=$((tries + 1))
+    am_clean_session
+    am_rotate_log amd
+done
+
+if [ "$served" -eq 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then
+    classify_failure "$rc" "$LOGS/amd.log"
+    record_startup --state failed --attempt "$tries" --max-attempts 3 --exit-code "$rc" \
+        --reason "$FAIL_REASON" --detail "$FAIL_DETAIL" --log "$LOGS/amd.log"
+    maybe_launch_recovery
+fi
+
+if [ "$rc" = 0 ] && [ -z "${AM_KEEP_WINESERVER-}" ]; then
+    for _ in $(seq 40); do
+        am_running AMPLibraryAgent.exe || break
+        sleep 0.5
+    done
+    "$WINESERVER" -k 2>/dev/null 9>&-
+fi
+exit "$rc"

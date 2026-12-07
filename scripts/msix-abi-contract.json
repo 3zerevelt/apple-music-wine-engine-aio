@@ -1,0 +1,764 @@
+{
+  "schema_version": 1,
+  "baseline_msix_version": "1.1792.39942.0",
+  "notes": "Declarative WinRT/COM/PE interop contract extracted from upstream/wine-engine/wrapper/src/*.c and tools/aio-setup. Contains zero proprietary Apple metadata or binaries.",
+  "ignored_system_iids": [
+    "IID_IInspectable_",
+    "IID_IAgileObject_",
+    "IID_IActivationFactory_",
+    "IID_IAsyncInfo_",
+    "IID_IWeakReference_",
+    "IID_IWeakReferenceSource_",
+    "IID_IDQCStatics",
+    "IID_IVector_IInspectable",
+    "IID_IResourceLoaderStatics2",
+    "IID_IResourceLoader"
+  ],
+  "package_identity": {
+    "name": "AppleInc.AppleMusicWin",
+    "publisher": "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75",
+    "architecture": "x64",
+    "required_exe_servers": [
+      "AMPLibraryAgent.exe"
+    ],
+    "required_proxy_stubs": [
+      "AMPLibraryAgent.Proxies.dll"
+    ]
+  },
+  "critical_codehash_files": [
+    "AMP.Core.winmd",
+    "AMP.Services.dll",
+    "AMP.Services.winmd",
+    "AMP.UI.ViewModels.winmd",
+    "AMP.Utils.dll",
+    "AMPLibraryAgent.Proxies.dll",
+    "AMPLibraryAgent.exe",
+    "ASL.dll",
+    "AuthKitWin.dll",
+    "CoreFoundation.dll",
+    "JavaScriptCoreV8.dll",
+    "v8.dll"
+  ],
+  "activatable_classes": [
+    {
+      "name": "AMP.Services.ServiceProvider",
+      "source": "app.c:114"
+    },
+    {
+      "name": "AMP.Services.CommonModels.MainPageViewModel",
+      "source": "app.c:133"
+    },
+    {
+      "name": "AMP.Services.Player",
+      "source": "player.c:38"
+    },
+    {
+      "name": "AMP.Services.PlayQueue",
+      "source": "queue.c:17"
+    },
+    {
+      "name": "AMP.Services.CommonModels.PlayQueueViewModel",
+      "source": "queue.c:153"
+    },
+    {
+      "name": "AMP.Services.CommonModels.ContentDescriptor",
+      "source": "lyrics.c:14"
+    },
+    {
+      "name": "AMP.Services.NotificationArgs",
+      "source": "page.c:170"
+    }
+  ],
+  "pinterface_iids": [
+    {
+      "c_name": "IID_IVector_IComponentModel",
+      "guid": "2c559b4a-4165-5e91-86f1-cd3ec0884419",
+      "generic_base_guid": "913337e9-11a1-4345-a3a2-4e7f956e222d",
+      "element_short_name": "IComponentModel",
+      "sources": [
+        "page.c:7",
+        "queue.c:10"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "IServiceProvider",
+      "c_name": "IID_IServiceProvider_",
+      "guid": "2027b2e9-93ea-5144-bbd1-2c2670ff15ef",
+      "short_name": "IServiceProvider",
+      "sources": ["app.c:25"],
+      "slots": [
+        { "slot": 6, "patterns": ["Initialize"], "param_count": 2, "source": "app.c:123" },
+        { "slot": 11, "patterns": ["AutoStartAsync"], "param_count": 0, "source": "app.c:124" },
+        { "slot": 16, "patterns": ["AgentPhase"], "param_count": 0, "source": "api.c:49" },
+        { "slot": 18, "patterns": ["AgentIsHung"], "param_count": 0, "source": "api.c:48" },
+        { "slot": 20, "patterns": ["ActivityService"], "param_count": 0, "source": "app.c:97" },
+        { "slot": 21, "patterns": ["AgentDebugService"], "param_count": 0, "source": "app.c:97" },
+        { "slot": 22, "patterns": ["ArtworkService"], "param_count": 0, "source": "app.c:97" },
+        { "slot": 23, "patterns": ["CloudLibraryService"], "param_count": 0, "source": "app.c:97" },
+        { "slot": 24, "patterns": ["LibraryService"], "param_count": 0, "source": "app.c:98" },
+        { "slot": 25, "patterns": ["PlaybackService"], "param_count": 0, "source": "app.c:98,189" },
+        { "slot": 26, "patterns": ["VideoPlaybackService"], "param_count": 0, "source": "app.c:98" },
+        { "slot": 27, "patterns": ["AppSettings"], "param_count": 0, "source": "player.c:50" },
+        { "slot": 28, "patterns": ["DialogService"], "param_count": 0, "source": "dialogs.c:252" },
+        { "slot": 30, "patterns": ["MenuPresenter"], "param_count": 0, "source": "play.c:305" },
+        { "slot": 31, "patterns": ["Navigation"], "param_count": 0, "source": "page.c:18" },
+        { "slot": 32, "patterns": ["NotificationCenter"], "param_count": 0, "source": "dialogs.c:80,page.c:173" },
+        { "slot": 33, "patterns": ["PageNotificationCenter"], "param_count": 0, "source": "dialogs.c:80" },
+        { "slot": 34, "patterns": ["AccountViewModel"], "param_count": 0, "source": "signin.c:70" }
+      ]
+    },
+    {
+      "id": "IServiceProviderStatics",
+      "c_name": "IID_IServiceProviderStatics",
+      "guid": "391eacbc-b710-5521-ab5c-651a3873ed97",
+      "short_name": "IServiceProviderStatics",
+      "sources": ["app.c:26"],
+      "slots": [
+        { "slot": 6, "patterns": ["InitializeAppContext"], "param_count": 0, "source": "app.c:118" }
+      ]
+    },
+    {
+      "id": "ICustomPageViewModelFactory",
+      "c_name": "IID_ICustomPageViewModelFactory",
+      "guid": "293942f8-c075-50d6-baa0-fe0ff0cadf1d",
+      "short_name": "ICustomPageViewModelFactory",
+      "sources": ["app.c:27"],
+      "implemented_by_wrapper": true,
+      "expected_method_count": 1,
+      "slots": [
+        { "slot": 6, "patterns": ["CreateViewModel"], "param_count": 2, "source": "app.c:63" }
+      ]
+    },
+    {
+      "id": "IService",
+      "c_name": "IID_IService",
+      "guid": "02bf1b3f-dcc7-5e21-b22b-7950bfc26e51",
+      "short_name": "IService",
+      "sources": ["app.c:30"],
+      "slots": [
+        { "slot": 6, "patterns": ["Name"], "param_count": 0, "source": "app.c:105" },
+        { "slot": 7, "patterns": ["AutoStart"], "param_count": 0, "source": "app.c:105" },
+        { "slot": 8, "patterns": ["IsStarted", "Started"], "param_count": 0, "source": "app.c:105,194" }
+      ]
+    },
+    {
+      "id": "IMainPageViewModelStatics",
+      "c_name": "IID_IMainPageViewModelStatics",
+      "guid": "1de2686d-0295-5a19-80bf-ed04322eafbd",
+      "short_name": "IMainPageViewModelStatics",
+      "sources": ["app.c:29"],
+      "slots": [
+        { "slot": 6, "patterns": ["TryLoadAsync"], "param_count": 1, "source": "app.c:136" }
+      ]
+    },
+    {
+      "id": "IMainPageViewModel",
+      "class_default": "AMP.Services.CommonModels.MainPageViewModel",
+      "short_name": "IMainPageViewModel",
+      "sources": ["app.c:142", "page.c:159", "queue.c:152"],
+      "slots": [
+        { "slot": 16, "patterns": ["put_IsPlayQueueOpen"], "param_count": 1, "source": "queue.c:152" },
+        { "slot": 30, "patterns": ["NavigatedTo"], "param_count": 0, "source": "app.c:142" },
+        { "slot": 31, "patterns": ["DeepLink", "Deeplink", "HandleUrl", "OpenUrl", "Uri", "Link"], "param_count": 2, "source": "page.c:159" }
+      ]
+    },
+    {
+      "id": "IPlayerStatics",
+      "c_name": "IID_IPlayerStatics",
+      "guid": "34d100f9-0f0a-5980-8f04-7af57fdb29b0",
+      "short_name": "IPlayerStatics",
+      "sources": ["player.c:5"],
+      "slots": [
+        { "slot": 6, "patterns": ["Instance"], "param_count": 0, "source": "player.c:39" }
+      ]
+    },
+    {
+      "id": "IPlayer",
+      "class_default": "AMP.Services.Player",
+      "short_name": "IPlayer",
+      "sources": ["player.c:30-31,139,175-176", "api.c:275,405,982,1053,1061", "lyrics.c:50", "main.c:46"],
+      "slots": [
+        { "slot": 6, "patterns": ["NowPlayingItem"], "param_count": 0, "source": "player.c:176,lyrics.c:33" },
+        { "slot": 7, "patterns": ["PlayerState", "State"], "param_count": 0, "source": "player.c:175" },
+        { "slot": 12, "patterns": ["Play"], "param_count": 0, "source": "api.c:275,982" },
+        { "slot": 13, "patterns": ["Pause"], "param_count": 0, "source": "api.c:275,412,982" },
+        { "slot": 14, "patterns": ["Stop"], "param_count": 0, "source": "api.c:982,main.c:46" },
+        { "slot": 16, "patterns": ["Previous", "SkipBack"], "param_count": 0, "source": "api.c:982" },
+        { "slot": 17, "patterns": ["Next", "SkipNext"], "param_count": 0, "source": "api.c:405" },
+        { "slot": 19, "patterns": ["Shuffle"], "param_count": 1, "source": "player.c:30" },
+        { "slot": 20, "patterns": ["Repeat"], "param_count": 1, "source": "player.c:31" },
+        { "slot": 22, "patterns": ["Seek"], "param_count": 2, "source": "api.c:1053" },
+        { "slot": 27, "patterns": ["SetVolume"], "param_count": 1, "source": "player.c:139,api.c:1061" },
+        { "slot": 50, "patterns": ["GetLyricsAsync"], "param_count": 2, "source": "lyrics.c:50" }
+      ]
+    },
+    {
+      "id": "IPlayerState",
+      "c_name": "IID_IPlayerState",
+      "guid": "befb99eb-336f-5199-9fb2-63635bc47319",
+      "short_name": "IPlayerState",
+      "sources": ["player.c:8"],
+      "slots": [
+        { "slot": 16, "patterns": ["Shuffle"], "param_count": 0, "source": "player.c:180" },
+        { "slot": 18, "patterns": ["Repeat"], "param_count": 0, "source": "player.c:180" },
+        { "slot": 21, "patterns": ["Volume"], "param_count": 0, "source": "player.c:179" },
+        { "slot": 24, "patterns": ["Paused"], "param_count": 0, "source": "player.c:179" },
+        { "slot": 25, "patterns": ["Playing"], "param_count": 0, "source": "player.c:179" }
+      ]
+    },
+    {
+      "id": "INowPlayingItem",
+      "c_name": "IID_INowPlayingItem",
+      "guid": "2dc5f65c-28f6-58aa-87cf-e4a7df9b9a4b",
+      "short_name": "INowPlayingItem",
+      "sources": ["player.c:6"],
+      "slots": [
+        { "slot": 6, "patterns": ["Subtitle"], "param_count": 0, "source": "player.c:152" },
+        { "slot": 7, "patterns": ["Artist"], "param_count": 0, "source": "player.c:187" },
+        { "slot": 8, "patterns": ["Album"], "param_count": 0, "source": "player.c:187" },
+        { "slot": 18, "patterns": ["ReleaseDate"], "param_count": 0, "source": "player.c:188" },
+        { "slot": 19, "patterns": ["Title"], "param_count": 0, "source": "player.c:187" },
+        { "slot": 21, "patterns": ["Genre"], "param_count": 0, "source": "player.c:188" },
+        { "slot": 24, "patterns": ["Placeholder"], "param_count": 0, "source": "player.c:196" },
+        { "slot": 30, "patterns": ["Position", "CurrentTime", "Elapsed"], "param_count": 0, "source": "player.c:196" },
+        { "slot": 31, "patterns": ["Duration"], "param_count": 0, "source": "player.c:196" },
+        { "slot": 38, "patterns": ["AudioFormat", "Format"], "param_count": 0, "source": "player.c:198" },
+        { "slot": 39, "patterns": ["SampleRate"], "param_count": 0, "source": "player.c:198" },
+        { "slot": 40, "patterns": ["BitDepth"], "param_count": 0, "source": "player.c:198" },
+        { "slot": 45, "patterns": ["PlayQueueItemID"], "param_count": 0, "source": "player.c:197" }
+      ]
+    },
+    {
+      "id": "IAppSettings",
+      "resolve_via": { "interface": "IServiceProvider", "slot": 27 },
+      "short_name": "IAppSettings",
+      "sources": ["player.c:51"],
+      "slots": [
+        { "slot": 8, "patterns": ["PlaybackSettings"], "param_count": 0, "source": "player.c:51" }
+      ]
+    },
+    {
+      "id": "IPlaybackSettings",
+      "resolve_via": { "interface": "IAppSettings", "slot": 8 },
+      "short_name": "IPlaybackSettings",
+      "sources": ["player.c:60-107"],
+      "slots": [
+        { "slot": 11, "patterns": ["get_CrossfadeSongs"], "param_count": 0, "source": "player.c:79" },
+        { "slot": 12, "patterns": ["put_CrossfadeSongs"], "param_count": 1, "source": "player.c:88" },
+        { "slot": 13, "patterns": ["get_CrossfadeValue"], "param_count": 0, "source": "player.c:79" },
+        { "slot": 14, "patterns": ["put_CrossfadeValue"], "param_count": 1, "source": "player.c:87" },
+        { "slot": 21, "patterns": ["get_LosslessAudio"], "param_count": 0, "source": "player.c:60" },
+        { "slot": 22, "patterns": ["put_LosslessAudio"], "param_count": 1, "source": "player.c:71" },
+        { "slot": 23, "patterns": ["get_StreamingAudioQuality"], "param_count": 0, "source": "player.c:61" },
+        { "slot": 24, "patterns": ["put_StreamingAudioQuality"], "param_count": 1, "source": "player.c:72" },
+        { "slot": 31, "patterns": ["get_DolbyAtmosSetting"], "param_count": 0, "source": "player.c:98" },
+        { "slot": 32, "patterns": ["put_DolbyAtmosSetting"], "param_count": 1, "source": "player.c:107" }
+      ]
+    },
+    {
+      "id": "IDialogService",
+      "c_name": "IID_IDialogService",
+      "guid": "4e87acf0-63b8-51b5-b1a4-0bc392f3657d",
+      "short_name": "IDialogService",
+      "sources": ["dialogs.c:13"],
+      "slots": [
+        { "slot": 7, "patterns": ["put_Implementation"], "param_count": 1, "source": "dialogs.c:259" }
+      ]
+    },
+    {
+      "id": "IDialogServiceImpl",
+      "c_name": "IID_IDialogServiceImpl",
+      "guid": "bbdd9570-d1a1-5767-8922-a227405dc59f",
+      "short_name": "IDialogServiceImpl",
+      "sources": ["dialogs.c:14,244-246"],
+      "implemented_by_wrapper": true,
+      "expected_method_count": 9,
+      "slots": [
+        { "slot": 6, "patterns": ["ShowInformation"], "param_count": 2, "source": "dialogs.c:182" },
+        { "slot": 7, "patterns": ["ShowDialogAsync"], "param_count": 1, "source": "dialogs.c:187" },
+        { "slot": 8, "patterns": ["ShowDialogAsync"], "param_count": 8, "source": "dialogs.c:196" },
+        { "slot": 9, "patterns": ["DismissDialog"], "param_count": 0, "source": "dialogs.c:210" },
+        { "slot": 10, "patterns": ["ShowAuthDialogAsync"], "param_count": 7, "source": "dialogs.c:216" },
+        { "slot": 11, "patterns": ["ShowModalContentAsync"], "param_count": 1, "source": "dialogs.c:231" },
+        { "slot": 12, "patterns": ["get_ModalContent"], "param_count": 0, "source": "dialogs.c:239" },
+        { "slot": 13, "patterns": ["get_Busy"], "param_count": 0, "source": "dialogs.c:241" },
+        { "slot": 14, "patterns": ["put_Busy"], "param_count": 1, "source": "dialogs.c:242" }
+      ]
+    },
+    {
+      "id": "IGDPRWelcomeDialogViewModel",
+      "c_name": "IID_IGDPRWelcomeDialogViewModel",
+      "guid": "b72fccc1-010e-5010-bed4-8de2383713dd",
+      "short_name": "IGDPRWelcomeDialogViewModel",
+      "sources": ["dialogs.c:15"],
+      "slots": [
+        { "slot": 6, "patterns": ["Title"], "param_count": 0, "source": "dialogs.c:24,31" },
+        { "slot": 7, "patterns": ["Subtitle"], "param_count": 0, "source": "dialogs.c:24,31" },
+        { "slot": 8, "patterns": ["Explanation"], "param_count": 0, "source": "dialogs.c:24,31" },
+        { "slot": 9, "patterns": ["SeeMoreTitle"], "param_count": 0, "source": "dialogs.c:24,31" },
+        { "slot": 11, "patterns": ["AcceptTitle"], "param_count": 0, "source": "dialogs.c:24,31" },
+        { "slot": 12, "patterns": ["AcceptAction"], "param_count": 0, "source": "dialogs.c:44" }
+      ]
+    },
+    {
+      "id": "INotificationCenter",
+      "resolve_via": { "interface": "IServiceProvider", "slot": 32 },
+      "short_name": "INotificationCenter",
+      "sources": ["dialogs.c:84", "page.c:174"],
+      "slots": [
+        { "slot": 6, "patterns": ["PostAsync"], "param_count": 1, "source": "page.c:174" },
+        { "slot": 7, "patterns": ["add_Notification"], "param_count": 1, "source": "dialogs.c:84" }
+      ]
+    },
+    {
+      "id": "INotificationArgsFactory",
+      "c_name": "IID_INotificationArgsFactory",
+      "guid": "9b1e00ef-237a-5724-b20b-565f84243a61",
+      "short_name": "INotificationArgsFactory",
+      "sources": ["page.c:11"],
+      "slots": [
+        { "slot": 6, "patterns": ["CreateInstance", "Create"], "param_count": 2, "source": "page.c:171" }
+      ]
+    },
+    {
+      "id": "INotificationArgs",
+      "class_default": "AMP.Services.NotificationArgs",
+      "short_name": "INotificationArgs",
+      "sources": ["dialogs.c:66-67"],
+      "slots": [
+        { "slot": 6, "patterns": ["Event", "Kind", "Notification", "Type"], "param_count": 0, "source": "dialogs.c:66" },
+        { "slot": 7, "patterns": ["Param", "Payload", "Object", "Args"], "param_count": 0, "source": "dialogs.c:67" }
+      ]
+    },
+    {
+      "id": "IContentDescriptorDriven",
+      "c_name": "IID_IContentDescriptorDriven",
+      "guid": "0db3eb30-b156-5201-ac4a-1326648c307b",
+      "short_name": "IContentDescriptorDriven",
+      "sources": ["lyrics.c:7", "page.c:10", "player.c:7"],
+      "slots": [
+        { "slot": 6, "patterns": ["ContentDescriptor"], "param_count": 0, "source": "lyrics.c:36,page.c:95,player.c:192" }
+      ]
+    },
+    {
+      "id": "IContentDescriptor",
+      "resolve_via": { "interface": "IContentDescriptorDriven", "slot": 6 },
+      "short_name": "IContentDescriptor",
+      "sources": ["page.c:96", "player.c:193"],
+      "slots": [
+        { "slot": 21, "patterns": ["AdamId", "AdamID"], "param_count": 0, "source": "page.c:96,player.c:193" }
+      ]
+    },
+    {
+      "id": "ICDStatics",
+      "c_name": "IID_ICDStatics",
+      "guid": "b747953e-2ef9-5270-8448-42dc51dd0609",
+      "short_name": "IContentDescriptorStatics",
+      "sources": ["lyrics.c:8"],
+      "slots": [
+        { "slot": 7, "patterns": ["DeserializeContentDescriptors"], "param_count": 1, "source": "lyrics.c:19" }
+      ]
+    },
+    {
+      "id": "ILyricsInfo",
+      "c_name": "IID_ILyricsInfo",
+      "guid": "8dc3ca60-b650-5649-b901-d152b6c110f4",
+      "short_name": "ILyricsInfo",
+      "sources": ["lyrics.c:9"],
+      "slots": [
+        { "slot": 6, "patterns": ["LyricsState", "State"], "param_count": 0, "source": "lyrics.c:59" },
+        { "slot": 13, "patterns": ["GetStaticLyrics"], "param_count": 0, "source": "lyrics.c:62" },
+        { "slot": 14, "patterns": ["GetTTML"], "param_count": 0, "source": "lyrics.c:61" },
+        { "slot": 15, "patterns": ["GetLanguage"], "param_count": 0, "source": "lyrics.c:60" }
+      ]
+    },
+    {
+      "id": "INavigation",
+      "resolve_via": { "interface": "IServiceProvider", "slot": 31 },
+      "short_name": "INavigation",
+      "sources": ["page.c:19"],
+      "slots": [
+        { "slot": 8, "patterns": ["RootStack"], "param_count": 0, "source": "page.c:19" }
+      ]
+    },
+    {
+      "id": "INavigationStack",
+      "resolve_via": { "interface": "INavigation", "slot": 8 },
+      "short_name": "INavigationStack",
+      "sources": ["page.c:20"],
+      "slots": [
+        { "slot": 6, "patterns": ["CurrentViewModel"], "param_count": 0, "source": "page.c:20" }
+      ]
+    },
+    {
+      "id": "IContentPageViewModel",
+      "c_name": "IID_IContentPageViewModel",
+      "guid": "23eb3799-0c8c-58d7-a3be-2136adca90b1",
+      "short_name": "IContentPageViewModel",
+      "sources": ["page.c:5"],
+      "slots": [
+        { "slot": 9, "patterns": ["Error"], "param_count": 0, "source": "page.c:29" },
+        { "slot": 14, "patterns": ["Loading"], "param_count": 0, "source": "page.c:28" },
+        { "slot": 18, "patterns": ["Page"], "param_count": 0, "source": "page.c:30,107" }
+      ]
+    },
+    {
+      "id": "IPage",
+      "resolve_via": { "interface": "IContentPageViewModel", "slot": 18 },
+      "short_name": "IPage",
+      "sources": ["page.c:112,114", "play.c:32,37"],
+      "slots": [
+        { "slot": 25, "patterns": ["PlayAllAction"], "param_count": 0, "source": "play.c:32" },
+        { "slot": 30, "patterns": ["HasSectionAtIndex"], "param_count": 1, "source": "page.c:112" },
+        { "slot": 31, "patterns": ["TryGetSectionAtIndex"], "param_count": 1, "source": "page.c:114" },
+        { "slot": 32, "patterns": ["UpdatePlayAllAction"], "param_count": 0, "source": "play.c:37" }
+      ]
+    },
+    {
+      "id": "IComponentModelContainer",
+      "c_name": "IID_IComponentModelContainer",
+      "guid": "e4d9e42b-143e-55a0-b149-346a4aa1d6b4",
+      "short_name": "IComponentModelContainer",
+      "sources": ["page.c:6"],
+      "slots": [
+        { "slot": 6, "patterns": ["Items", "Models", "Components", "Children"], "param_count": 0, "source": "page.c:41,61" }
+      ]
+    },
+    {
+      "id": "ITitledComponent",
+      "c_name": "IID_ITitledComponent",
+      "guid": "29691940-53dc-5c20-942f-29eb78f38f1f",
+      "short_name": "ITitledComponent",
+      "sources": ["page.c:8"],
+      "slots": [
+        { "slot": 6, "patterns": ["Title"], "param_count": 0, "source": "page.c:93" }
+      ]
+    },
+    {
+      "id": "IPlayActionDriven",
+      "c_name": "IID_IPlayActionDriven",
+      "guid": "c09c6d38-f0c9-5415-a685-40d75ba42aa9",
+      "short_name": "IPlayActionDriven",
+      "sources": ["page.c:9"],
+      "slots": [
+        { "slot": 6, "patterns": ["PlayAction"], "param_count": 0, "source": "page.c:94" }
+      ]
+    },
+    {
+      "id": "IMenuPresenter",
+      "resolve_via": { "interface": "IServiceProvider", "slot": 30 },
+      "short_name": "IMenuPresenter",
+      "sources": ["play.c:308"],
+      "slots": [
+        { "slot": 6, "patterns": ["GetObjectMenuItemsAsync"], "param_count": 2, "source": "play.c:308" }
+      ]
+    },
+    {
+      "id": "IMenuItem",
+      "c_name": "IID_IMenuItem",
+      "guid": "bc1ce5b9-11c2-5748-9e5e-a7fb27480101",
+      "short_name": "IMenuItem",
+      "sources": ["play.c:190"],
+      "slots": [
+        { "slot": 9, "patterns": ["Title"], "param_count": 0, "source": "play.c:276" },
+        { "slot": 11, "patterns": ["Segue"], "param_count": 0, "source": "play.c:276" }
+      ]
+    },
+    {
+      "id": "IPlayQueueStatics",
+      "c_name": "IID_IPlayQueueStatics",
+      "guid": "1cf4c1e2-8da2-5642-911b-6f68d69d9f68",
+      "short_name": "IPlayQueueStatics",
+      "sources": ["queue.c:6"],
+      "slots": [
+        { "slot": 6, "patterns": ["Current"], "param_count": 0, "source": "queue.c:18" }
+      ]
+    },
+    {
+      "id": "IPlayQueue",
+      "c_name": "IID_IPlayQueue",
+      "guid": "5da4729b-8546-5210-b8a2-066b11d68e8d",
+      "short_name": "IPlayQueue",
+      "sources": ["queue.c:7"],
+      "slots": [
+        { "slot": 8, "patterns": ["AutoPlayActive"], "param_count": 0, "source": "queue.c:131" },
+        { "slot": 9, "patterns": ["Sections"], "param_count": 0, "source": "queue.c:32" },
+        { "slot": 12, "patterns": ["SetAutoPlayEnabledAsync"], "param_count": 1, "source": "queue.c:140" },
+        { "slot": 13, "patterns": ["PlayPlayQueueItemAsync"], "param_count": 1, "source": "queue.c:90" },
+        { "slot": 14, "patterns": ["MovePlayQueueItemsAsync"], "param_count": 2, "source": "queue.c:113" },
+        { "slot": 15, "patterns": ["DeletePlayQueueItemsAsync"], "param_count": 1, "source": "queue.c:101" }
+      ]
+    },
+    {
+      "id": "IPlayQueueItem",
+      "c_name": "IID_IPlayQueueItem",
+      "guid": "72fe9b2f-3de1-5517-8f3d-ebaafafd2552",
+      "short_name": "IPlayQueueItem",
+      "sources": ["queue.c:8"],
+      "slots": [
+        { "slot": 6, "patterns": ["PlayQueueItemID"], "param_count": 0, "source": "queue.c:73" }
+      ]
+    },
+    {
+      "id": "IPlayQueueSection",
+      "c_name": "IID_IPlayQueueSection",
+      "guid": "d05888fd-5cd9-5db6-98de-d9c14f17529b",
+      "short_name": "IPlayQueueSection",
+      "sources": ["queue.c:9"],
+      "slots": [
+        { "slot": 6, "patterns": ["SectionKind"], "param_count": 0, "source": "queue.c:168" }
+      ]
+    },
+    {
+      "id": "IAccountViewModel",
+      "c_name": "IID_IAccountViewModel",
+      "guid": "947f2669-9b1b-57a1-974d-5e0e4b192da6",
+      "short_name": "IAccountViewModel",
+      "sources": ["signin.c:11"],
+      "slots": [
+        { "slot": 7, "patterns": ["Name", "DisplayName", "AccountName", "Email", "User"], "param_count": 0, "source": "signin.c:106" },
+        { "slot": 11, "patterns": ["SignedIn"], "param_count": 0, "source": "signin.c:83" },
+        { "slot": 12, "patterns": ["IsEnrolledInMusic", "Enrolled"], "param_count": 0, "source": "signin.c:94,106" },
+        { "slot": 16, "patterns": ["SignInAsync"], "param_count": 1, "source": "signin.c:98" }
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "id": "PSAudioQuality",
+      "resolve_via_return": { "interface": "IPlaybackSettings", "slot": 23 },
+      "short_names": ["PSAudioQuality"],
+      "source": "player.c:10-11",
+      "expected_values": {
+        "1": ["HighQuality", "AAC", "Standard"],
+        "2": ["Lossless"],
+        "3": ["HighRes", "HiRes"]
+      }
+    },
+    {
+      "id": "AudioFormat",
+      "resolve_via_return": { "interface": "INowPlayingItem", "slot": 38 },
+      "short_names": ["AudioFormat", "PlaybackAudioFormat"],
+      "source": "player.c:12-13",
+      "expected_values": {
+        "1": ["Lossless"],
+        "2": ["HighRes", "HiRes"]
+      }
+    },
+    {
+      "id": "ShuffleMode",
+      "resolve_via_return": { "interface": "IPlayerState", "slot": 16 },
+      "short_names": ["ShuffleMode"],
+      "source": "player.c:15",
+      "expected_values": {
+        "0": ["Off", "None"],
+        "1": ["Songs", "Tracks", "On"],
+        "2": ["Albums"]
+      }
+    },
+    {
+      "id": "RepeatMode",
+      "resolve_via_return": { "interface": "IPlayerState", "slot": 18 },
+      "short_names": ["RepeatMode"],
+      "source": "player.c:16",
+      "expected_values": {
+        "0": ["Off", "None"],
+        "1": ["All"],
+        "2": ["One"]
+      }
+    },
+    {
+      "id": "PSDolbyAtmosSetting",
+      "resolve_via_return": { "interface": "IPlaybackSettings", "slot": 31 },
+      "short_names": ["PSDolbyAtmosSetting", "DolbyAtmosSetting"],
+      "source": "player.c:92-93",
+      "expected_values": {
+        "1": ["Auto"],
+        "2": ["Always", "On"],
+        "3": ["Off"]
+      }
+    },
+    {
+      "id": "PlayQueueSectionKind",
+      "resolve_via_return": { "interface": "IPlayQueueSection", "slot": 6 },
+      "short_names": ["PlayQueueSectionKind", "SectionKind"],
+      "source": "queue.h:30",
+      "expected_values": {
+        "1": ["History"],
+        "2": ["Current", "NowPlaying"],
+        "3": ["Next", "Added", "UpNext"],
+        "5": ["AutoPlay", "Autoplay", "Infinity"]
+      }
+    },
+    {
+      "id": "LyricsState",
+      "resolve_via_return": { "interface": "ILyricsInfo", "slot": 6 },
+      "short_names": ["LyricsState"],
+      "source": "lyrics.h:7",
+      "expected_values": {
+        "2": ["Static"],
+        "3": ["TTML", "Timed", "Synced"]
+      }
+    }
+  ],
+  "pe_invariants": [
+    {
+      "file": "AMPLibraryAgent.exe",
+      "kind": "import",
+      "dll": "RPCRT4.dll",
+      "symbol": "NdrStubCall3",
+      "source": "tools/aio-setup/src/pe.rs + setup-prefix.sh"
+    },
+    {
+      "file": "AMP.Services.dll",
+      "kind": "export",
+      "symbol": "DllGetActivationFactory",
+      "source": "winrt.c:54"
+    },
+    {
+      "file": "AMP.Services.dll",
+      "kind": "import",
+      "dll": "AuthKitWin.dll",
+      "symbol": "?SetUIProvider@@YAXPEAVAKUIProvider@@@Z",
+      "source": "akui.c:166"
+    },
+    {
+      "file": "AMP.Services.dll",
+      "kind": "import",
+      "dll": "AMP.Utils.dll",
+      "symbol": "?ClipboardContainsContentDescriptors@Utils@AMP@winrt@@YA_NXZ",
+      "source": "app.c:164"
+    },
+    {
+      "file": "AMP.Utils.dll",
+      "kind": "export",
+      "symbol": "?OSLogInitialize@@YAXPEBD@Z",
+      "source": "app.c:166"
+    },
+    {
+      "file": "AMP.Utils.dll",
+      "kind": "export",
+      "symbol": "?ClipboardContainsContentDescriptors@Utils@AMP@winrt@@YA_NXZ",
+      "source": "app.c:164"
+    },
+    {
+      "file": "AMP.Utils.dll",
+      "kind": "export_prefix",
+      "symbol": "?os_log_with_type_impl@@",
+      "source": "oslog.c:110"
+    },
+    {
+      "file": "AMP.Utils.dll",
+      "kind": "export_prefix",
+      "symbol": "?os_log_with_type_impl_noformat@@",
+      "source": "oslog.c:109"
+    },
+    {
+      "file": "ASL.dll",
+      "kind": "export",
+      "symbol": "asl_log",
+      "source": "oslog.c:108"
+    },
+    {
+      "file": "AuthKitWin.dll",
+      "kind": "export",
+      "symbol": "AKSecondFactorCodeKey",
+      "source": "akui.c:147"
+    },
+    {
+      "file": "AuthKitWin.dll",
+      "kind": "export",
+      "symbol": "?AKCreateAuthenticationError@@YAPEAU__CFError@@W4AKAppleIDAuthenticationError@@@Z",
+      "source": "akui.c:148"
+    },
+    {
+      "file": "AuthKitWin.dll",
+      "kind": "export",
+      "symbol": "?SetUIProvider@@YAXPEAVAKUIProvider@@@Z",
+      "source": "akui.c:149"
+    },
+    {
+      "file": "AuthKitWin.dll",
+      "kind": "export",
+      "symbol": "??0AKUIProvider@@QEAA@XZ",
+      "source": "akui.c:150"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "CFDictionaryCreateMutable",
+      "source": "akui.c:142"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "CFDictionarySetValue",
+      "source": "akui.c:142"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "CFStringCreateWithCString",
+      "source": "akui.c:142"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "CFStringGetCString",
+      "source": "akui.c:143"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "CFRelease",
+      "source": "akui.c:143"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "kCFAllocatorDefault",
+      "source": "akui.c:143"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "kCFTypeDictionaryKeyCallBacks",
+      "source": "akui.c:145"
+    },
+    {
+      "file": "CoreFoundation.dll",
+      "kind": "export",
+      "symbol": "kCFTypeDictionaryValueCallBacks",
+      "source": "akui.c:146"
+    },
+    {
+      "file": "JavaScriptCoreV8.dll",
+      "kind": "import",
+      "dll": "v8.dll",
+      "symbol": "?AddGCEpilogueCallback@Isolate@v8@@QEAAXP6AXPEAV12@W4GCType@2@W4GCCallbackFlags@2@PEAX@Z31@Z",
+      "source": "jsvalues.c:21-22,58"
+    },
+    {
+      "file": "v8.dll",
+      "kind": "export",
+      "symbol": "?AddGCEpilogueCallback@Isolate@v8@@QEAAXP6AXPEAV12@W4GCType@2@W4GCCallbackFlags@2@PEAX@Z31@Z",
+      "source": "jsvalues.c:21-22,57"
+    }
+  ],
+  "manual_offset_watch": [
+    {
+      "file": "JavaScriptCoreV8.dll",
+      "source": "wrapper/src/jsvalues.c:18",
+      "constant": "COUNT_OFFSET = 0x78",
+      "note": "Private context-group struct offset for queued JSValue wrapper chunks; runtime self-disables if mismatched, but verify disassembly of the AddGCEpilogueCallback callback to preserve low memory growth."
+    },
+    {
+      "file": "AuthKitWin.dll",
+      "source": "wrapper/src/akui.c:9-14,23,155-164",
+      "constant": "AKUIProvider vtable[0..7] & base size <= 0x800",
+      "note": "Hand-built C++ subclass vtable for AKUIProvider; verify slot order if AuthKitWin.dll changed."
+    }
+  ]
+}

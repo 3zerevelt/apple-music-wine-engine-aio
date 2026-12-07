@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+name: Flatpak Evaluation Spike
+
+on:
+  workflow_dispatch:
+    inputs:
+      appimage_run_id:
+        description: "Optional release.yml workflow run ID to fetch AppImage artifact from (defaults to latest successful release.yml run)"
+        type: string
+        default: ""
+      version:
+        description: "Version label for Flatpak bundle filename"
+        type: string
+        default: "0.1.0-dev"
+
+permissions: {}
+
+concurrency:
+  group: flatpak-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flatpak-spike:
+    name: Build & Empirically Probe Flatpak Sandbox (bwrap)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download AppImage artifact from release.yml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RUN_ID: ${{ inputs.appimage_run_id }}
+        run: |
+          set -euo pipefail
+          RUN_ID="$INPUT_RUN_ID"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(
+              gh run list \
+                --repo "$GH_REPO" \
+                --workflow release.yml \
+                --status success \
+                --limit 1 \
+                --json databaseId \
+                --jq '.[0].databaseId // ""'
+            )"
+          fi
+          [ -n "$RUN_ID" ] || {
+            echo "error: no successful release.yml run found; run release.yml first or pass appimage_run_id" >&2
+            exit 1
+          }
+          echo "Downloading AppImage artifact from release.yml run $RUN_ID"
+          mkdir -p dist/appimage
+          gh run download "$RUN_ID" \
+            --repo "$GH_REPO" \
+            --name apple-music-wine-engine-aio-appimage-linux-x64 \
+            --dir dist/appimage
+          ls -lh dist/appimage
+
+      - name: Install flatpak, flatpak-builder, AppStream, PipeWire, and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flatpak flatpak-builder appstream \
+            xvfb xauth dbus-x11 \
+            pipewire pipewire-pulse pipewire-bin pulseaudio-utils
+          # Allow bubblewrap unprivileged user namespaces on Ubuntu 24.04 runners.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install Freedesktop 25.08 runtime, SDK, and Electron2 BaseApp
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08 \
+            org.freedesktop.Sdk//25.08 \
+            org.electronjs.Electron2.BaseApp//25.08
+
+      - name: Build Flatpak bundle and run empirical bwrap sandbox probes
+        env:
+          APP_VERSION: ${{ inputs.version }}
+        run: |
+          APPIMAGE="$(find dist/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+          bash scripts/build-flatpak.sh \
+            --appimage "$APPIMAGE" \
+            --version "$APP_VERSION" \
+            --smoke-test \
+            --report-md dist/flatpak/smoke-report.md
+          cat dist/flatpak/smoke-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Flatpak prototype bundle and smoke report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-wine-engine-aio-flatpak-spike-linux-x64
+          path: |
+            dist/flatpak/*.flatpak
+            dist/flatpak/SHA256SUMS
+            dist/flatpak/smoke-report.md
+          retention-days: 7

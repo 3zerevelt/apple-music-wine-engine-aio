@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+name: Track Upstream Dependencies
+
+on:
+  schedule:
+    - cron: "0 13 * * 1" # Weekly on Mondays at 13:00 UTC
+  workflow_dispatch:
+    inputs:
+      create_issue:
+        description: "Create or update the rolling upstream-drift GitHub issue on drift/errors"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: track-upstream
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check External Pins & Upstream Drift
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run upstream dependency check
+        id: upstream
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check-upstream.py \
+            --json /tmp/upstream-report.json \
+            --markdown /tmp/upstream-report.md
+          cat /tmp/upstream-report.md >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PYEOF' >> "$GITHUB_OUTPUT"
+          import json
+          r = json.load(open("/tmp/upstream-report.json", encoding="utf-8"))
+          print(f"drift_count={r['drift_count']}")
+          print(f"error_count={r['error_count']}")
+          PYEOF
+
+      - name: Create or update rolling drift issue
+        if: >-
+          (github.event_name == 'schedule' || inputs.create_issue == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DRIFT_COUNT: ${{ steps.upstream.outputs.drift_count }}
+          ERROR_COUNT: ${{ steps.upstream.outputs.error_count }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          LABEL="upstream-drift"
+          TITLE="Upstream dependency updates detected"
+
+          existing_num="$(
+            gh issue list \
+              --repo "$GH_REPO" \
+              --state open \
+              --label "$LABEL" \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // ""'
+          )"
+
+          if [ "$DRIFT_COUNT" = "0" ] && [ "$ERROR_COUNT" = "0" ]; then
+            if [ -n "$existing_num" ]; then
+              gh issue close "$existing_num" \
+                --repo "$GH_REPO" \
+                --comment "All tracked external dependencies now match \`versions.json\` ([workflow run]($RUN_URL))."
+            fi
+            exit 0
+          fi
+
+          gh label create "$LABEL" \
+            --repo "$GH_REPO" \
+            --color "0e8a16" \
+            --description "Automated external dependency drift reports" \
+            --force >/dev/null
+
+          {
+            cat /tmp/upstream-report.md
+            printf '\n---\nUpdated by [Track Upstream Dependencies](%s).\n' "$RUN_URL"
+          } > /tmp/issue-body.md
+
+          if [ -n "$existing_num" ]; then
+            gh issue edit "$existing_num" --repo "$GH_REPO" --body-file /tmp/issue-body.md
+          else
+            gh issue create \
+              --repo "$GH_REPO" \
+              --title "$TITLE" \
+              --label "$LABEL" \
+              --body-file /tmp/issue-body.md
+          fi
+
+      - name: Fail job if any upstream probe errored
+        if: steps.upstream.outputs.error_count != '0'
+        run: |
+          echo "::error::One or more upstream probes failed; see summary table above."
+          exit 1

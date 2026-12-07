@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "submodules": {
+    "wine_engine": {
+      "repo": "Terrails/wine-engine-for-apple-music",
+      "branch": "main",
+      "commit": "5c9742b00c7420a87ea95b2db39281544ec22c8d",
+      "license": "LGPL-2.1-or-later",
+      "tracking_issues": []
+    },
+    "sidra": {
+      "repo": "Terrails/sidra",
+      "branch": "wine-engine",
+      "commit": "28826bc7413452ba031f4edd4388f17f8568d67f",
+      "license": "BlueOak-1.0.0"
+    }
+  },
+  "build": {
+    "elf_base_image": "debian:12-slim",
+    "pe_base_image": "ubuntu:24.04",
+    "glibc_max": "2.36",
+    "wine": {
+      "source": "winehq-apt",
+      "branch": "devel",
+      "ubuntu_codename": "noble",
+      "apt_version": "",
+      "tested_version": "11.20"
+    },
+    "python": {
+      "dnfile": "0.18.0",
+      "pefile": "2024.8.26"
+    },
+    "nuget_metadata": {
+      "microsoft.windows.sdk.contracts": {
+        "version": "10.0.26100.7175",
+        "sha256": "edcfd36ad8e378d206ab00245e74bcf9fcb49d2a14a3e1f3d5e2c2d1adbcd593"
+      },
+      "microsoft.windowsappsdk.winui": {
+        "version": "2.3.9",
+        "sha256": "d36145bd6c0f46fc04e07fb4af365d093fb42c39b625948d0ead07a0b26fce96"
+      },
+      "microsoft.windowsappsdk.interactiveexperiences": {
+        "version": "2.1.9",
+        "sha256": "f9159d73e3e46717f159606e43b4acf8336aaff5bdd4d395fe3a93fdb41437ac"
+      }
+    }
+  },
+  "runtime_wine": {
+    "source": "kron4ek-wow64",
+    "repo": "Kron4ek/Wine-Builds",
+    "version": "11.23",
+    "asset": "wine-11.23-amd64-wow64.tar.xz",
+    "url": "https://github.com/Kron4ek/Wine-Builds/releases/download/11.23/wine-11.23-amd64-wow64.tar.xz",
+    "sha256": "9f5cda8a0f5f8ca0e08337fd133952ae49f0eddf9f63a6879ccec47cdfcc294d",
+    "glibc_max": "2.36",
+    "license": "LGPL-2.1-or-later"
+  },
+  "runtime_deps": {
+    "apple_music": {
+      "store_product_id": "9PFHDD62MXS1",
+      "package_family_name": "AppleInc.AppleMusicWin_nzyj5cx40ttqa",
+      "wu_category_id": "cf497837-70f4-4c2a-9b9d-3d5767379bb1",
+      "channel": "Retail",
+      "architecture": "x64",
+      "version": "1.1792.39942.0",
+      "filename": "MusicPackage_1.1792.39942.0_x64.msix",
+      "sha256": "f7638e28863fbd21c5c07eb4413f797762fd6f6fdaa0f17cc23a87fb46e7efb7",
+      "fe3": {
+        "update_id": "ad77a74b-6e67-4ca5-ab4c-daf075718779",
+        "revision": 1,
+        "bundle_size": 437511185,
+        "bundle_sha1_b64": "NFcDOvzs0Hn6byEt9ub6WyBl8vo=",
+        "root_ca_url": "https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt",
+        "root_ca_sha256": "847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61"
+      }
+    },
+    "apple_root_ca": {
+      "url": "https://www.apple.com/appleca/AppleIncRootCertificate.cer",
+      "sha256": "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
+    },
+    "vcrun2022": {
+      "winget_id": "Microsoft.VCRedist.2015+.x64",
+      "version": "14.52.37029.0",
+      "url": "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe",
+      "sha256": "9c02c9ed120f671b900e6b9471d890e3b2414117a7e53f4ae2e855466fa2b7c9"
+    }
+  },
+  "frontend": {
+    "electron_repo": "castlabs/electron-releases",
+    "electron_version": "v45.2.1+wvcus",
+    "node_version": "24"
+  }
+}

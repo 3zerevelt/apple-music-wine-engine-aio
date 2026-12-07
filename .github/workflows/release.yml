@@ -1,0 +1,387 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+name: Release AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "App version string for test build (e.g. 0.1.0-dev)"
+        type: string
+        default: "0.1.0-dev"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-engine:
+    name: Build LGPL Engine Bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Read build pins from versions.json
+        id: pins
+        run: |
+          python3 - <<'PYEOF' >> "$GITHUB_OUTPUT"
+          import json
+          v = json.load(open("versions.json", encoding="utf-8"))
+          print(f"glibc_max={v['build']['glibc_max']}")
+          print(f"wine_branch={v['build']['wine']['branch']}")
+          print(f"wine_version={v['build']['wine']['apt_version']}")
+          PYEOF
+
+      - name: Cache Docker Buildx layers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: engine-builder-v2-${{ hashFiles('containers/engine-builder.Containerfile', 'upstream/wine-engine/requirements.txt', 'versions.json') }}
+          restore-keys: |
+            engine-builder-v2-
+
+      - name: Build Debian 12 ELF and Ubuntu 24.04 PE builder images
+        run: |
+          docker buildx create --name aio-release-builder --driver docker-container --use
+          elf_cache_from=""
+          if [ -f /tmp/.buildx-cache/elf/index.json ]; then
+            elf_cache_from="--cache-from type=local,src=/tmp/.buildx-cache/elf"
+          fi
+          pe_cache_from=""
+          if [ -f /tmp/.buildx-cache/pe/index.json ]; then
+            pe_cache_from="--cache-from type=local,src=/tmp/.buildx-cache/pe"
+          fi
+          mkdir -p /tmp/.buildx-cache-new/elf /tmp/.buildx-cache-new/pe
+          # shellcheck disable=SC2086
+          docker buildx build \
+            --file containers/engine-builder.Containerfile \
+            --target elf-builder \
+            $elf_cache_from \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new/elf,mode=max \
+            --tag aio-elf-builder:release \
+            --load \
+            .
+          # shellcheck disable=SC2086
+          docker buildx build \
+            --file containers/engine-builder.Containerfile \
+            --target pe-builder \
+            --build-arg "WINE_BRANCH=${{ steps.pins.outputs.wine_branch }}" \
+            --build-arg "WINE_VERSION=${{ steps.pins.outputs.wine_version }}" \
+            $pe_cache_from \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new/pe,mode=max \
+            --tag aio-pe-builder:release \
+            --load \
+            .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+      - name: Cache NuGet WinRT metadata (build-time only)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/wine-engine/metadata
+          key: metadata-${{ hashFiles('upstream/wine-engine/tools/fetch-metadata.sh') }}
+
+      - name: Compile libampulse.so in Debian 12 container
+        run: |
+          mkdir -p "${{ github.workspace }}/build/elf"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            aio-elf-builder:release \
+            scripts/build-engine.sh \
+              --libampulse-only /workspace/build/elf/libampulse.so \
+              --max-glibc "${{ steps.pins.outputs.glibc_max }}"
+
+      - name: Compile PE shims/wrapper and assemble engine bundle
+        run: |
+          mkdir -p "${{ github.workspace }}/.cache/wine-engine"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            aio-pe-builder:release \
+            scripts/build-engine.sh \
+              --cache-dir /workspace/.cache/wine-engine \
+              --libampulse /workspace/build/elf/libampulse.so \
+              --max-glibc "${{ steps.pins.outputs.glibc_max }}"
+
+      - name: Upload engine bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-engine-linux-x64
+          path: |
+            dist/apple-music-engine-linux-x64.tar.gz
+            dist/engine/manifest.json
+            dist/engine/SHA256SUMS
+          retention-days: 14
+
+  build-wine:
+    name: Assemble Bundled WoW64 Wine Runtime (W2-A)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache upstream Wine tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/wine
+          key: wine-archive-${{ hashFiles('versions.json') }}
+
+      - name: Fetch, strip, and audit Wine runtime
+        run: bash scripts/build-wine.sh
+
+      - name: Upload stripped Wine runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-wine-linux-x64
+          path: |
+            dist/apple-music-wine-linux-x64.tar.gz
+            dist/wine/manifest.json
+            dist/wine/SHA256SUMS
+          retention-days: 14
+
+  build-setup:
+    name: Build Static Setup Helper (musl)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install musl-tools and Rust musl target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tools/aio-setup/target
+          key: cargo-aio-setup-musl-${{ hashFiles('tools/aio-setup/Cargo.lock') }}
+          restore-keys: |
+            cargo-aio-setup-musl-
+
+      - name: Run unit tests and build static aio-setup
+        run: |
+          cargo test --manifest-path tools/aio-setup/Cargo.toml --locked
+          bash scripts/build-setup.sh --target x86_64-unknown-linux-musl --require-static
+
+      - name: Upload setup helper artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-aio-setup-linux-x64
+          path: |
+            dist/apple-music-aio-setup-linux-x64.tar.gz
+            dist/setup/manifest.json
+            dist/setup/SHA256SUMS
+          retention-days: 14
+
+  build-appimage:
+    name: Assemble Linux x86_64 AppImage
+    needs: [build-engine, build-wine, build-setup]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: upstream/sidra/.nvmrc
+          cache: npm
+          cache-dependency-path: upstream/sidra/package-lock.json
+
+      - name: Cache Electron and electron-builder binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-linux-x64-${{ hashFiles('upstream/sidra/package-lock.json') }}
+
+      - name: Download engine bundle artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: apple-music-engine-linux-x64
+          path: dist/engine-artifact
+
+      - name: Download Wine runtime artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: apple-music-wine-linux-x64
+          path: dist/wine-artifact
+
+      - name: Download setup helper artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: apple-music-aio-setup-linux-x64
+          path: dist/setup-artifact
+
+      - name: Unpack engine, Wine runtime, and setup helper into dist/
+        run: |
+          mkdir -p dist/engine dist/wine dist/setup
+          tar -xzf dist/engine-artifact/apple-music-engine-linux-x64.tar.gz -C dist/engine
+          tar -xzf dist/wine-artifact/apple-music-wine-linux-x64.tar.gz -C dist/wine
+          tar -xzf dist/setup-artifact/apple-music-aio-setup-linux-x64.tar.gz -C dist/setup
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${INPUT_VERSION:-0.1.0-dev}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and smoke-test AppImage
+        run: bash scripts/build-appimage.sh --version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify clean submodules after packaging
+        run: |
+          test -z "$(git -C upstream/wine-engine status --porcelain --untracked-files=no)"
+          test -z "$(git -C upstream/sidra status --porcelain --untracked-files=no)"
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-wine-engine-aio-appimage-linux-x64
+          path: |
+            dist/appimage/*.AppImage
+            dist/appimage/SHA256SUMS
+          retention-days: 14
+
+  test-distros:
+    name: Verify AppImage on ${{ matrix.distro }} (PipeWire dynamic/fixed + PulseAudio)
+    needs: [build-appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [arch, fedora, ubuntu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: apple-music-wine-engine-aio-appimage-linux-x64
+          path: dist/appimage
+
+      - name: Run container verification on ${{ matrix.distro }}
+        run: |
+          APPIMAGE="$(find dist/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+          chmod +x "$APPIMAGE"
+          bash scripts/test-distros.sh --appimage "$APPIMAGE" "${{ matrix.distro }}"
+
+  test-nix-appimage:
+    name: Verify Nix Flake AppImage Wrapper (FHS)
+    needs: [build-appimage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: apple-music-wine-engine-aio-appimage-linux-x64
+          path: dist/appimage
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Wrap CI AppImage with flake.nix#lib.mkAppImagePackage and smoke-test
+        env:
+          APP_VERSION: ${{ needs.build-appimage.outputs.version }}
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          APPIMAGE="$(readlink -f "$(find dist/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)")"
+          chmod +x "$APPIMAGE"
+          nix build --impure --print-build-logs --expr "
+            let
+              flake = builtins.getFlake \"path:${GITHUB_WORKSPACE}\";
+            in
+            flake.lib.mkAppImagePackage {
+              version = \"${APP_VERSION}\";
+              src = ${APPIMAGE};
+            }
+          "
+          test -x result/bin/apple-music-wine-engine-aio
+          test -f result/share/applications/apple-music-wine-engine-aio.desktop
+          grep -q '^Exec=apple-music-wine-engine-aio %U$' result/share/applications/apple-music-wine-engine-aio.desktop
+          grep -q '^\[Desktop Action Settings\]$' result/share/applications/apple-music-wine-engine-aio.desktop
+          grep -q '^\[Desktop Action Recover\]$' result/share/applications/apple-music-wine-engine-aio.desktop
+          test -f result/share/icons/hicolor/256x256/apps/apple-music-wine-engine-aio.png
+          test -f result/share/licenses/apple-music-wine-engine-aio/LICENSE
+          test -f result/share/licenses/apple-music-wine-engine-aio/NOTICE.md
+          INFO="$(./result/bin/apple-music-wine-engine-aio --bundle-info)"
+          printf '%s\n' "$INFO"
+          grep -q '^wine_version=wine-11\.' <<<"$INFO"
+          grep -q '^setup_version=aio-setup ' <<<"$INFO"
+          STATUS="$(AM_PREFIX=/tmp/aio-nix-empty ./result/bin/apple-music-wine-engine-aio --status --json)"
+          grep -q '"needs_setup": true' <<<"$STATUS"
+
+  publish-draft-release:
+    name: Publish Draft GitHub Release
+    needs: [build-engine, build-appimage, test-distros, test-nix-appimage]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets/
+
+      - name: Prepare combined SHA256SUMS
+        run: |
+          mkdir -p publish
+          cp release-assets/apple-music-wine-engine-aio-appimage-linux-x64/*.AppImage publish/
+          cp release-assets/apple-music-engine-linux-x64/apple-music-engine-linux-x64.tar.gz publish/
+          (cd publish && sha256sum ./*.AppImage apple-music-engine-linux-x64.tar.gz > SHA256SUMS)
+          cat publish/SHA256SUMS
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GH_REPO" \
+            --draft \
+            --generate-notes \
+            --title "Apple Music Wine Engine AIO $TAG" \
+            publish/*.AppImage \
+            publish/apple-music-engine-linux-x64.tar.gz \
+            publish/SHA256SUMS

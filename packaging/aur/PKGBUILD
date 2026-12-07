@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Maintainer: Apple Music Wine Engine AIO contributors <https://github.com/3zerevelt/apple-music-wine-engine-aio>
+#
+# Prebuilt all-in-one Linux distribution of Terrails/wine-engine-for-apple-music
+# and Terrails/sidra (AppImage extract). Bundles only open-source components
+# (unmodified upstream Sidra UI, CastLabs Electron, prebuilt LGPL shims, stripped
+# WoW64 Wine runtime, and static aio-setup). Proprietary Apple/Microsoft packages
+# are never included; aio-setup fetches and verifies them on first run.
+#
+# Version and checksum are stamped by scripts/update-packaging.sh on release tags.
+
+pkgname=apple-music-wine-engine-aio-bin
+pkgver=0.1.0.dev
+_appver=0.1.0-dev
+pkgrel=1
+pkgdesc="Unofficial all-in-one Linux package for Apple Music Wine Engine + Sidra"
+arch=('x86_64')
+url="https://github.com/3zerevelt/apple-music-wine-engine-aio"
+license=('LGPL-2.1-or-later' 'BlueOak-1.0.0' 'MIT')
+depends=(
+  'alsa-lib'
+  'at-spi2-core'
+  'cairo'
+  'curl'
+  'dbus'
+  'expat'
+  'fontconfig'
+  'freetype2'
+  'glib2'
+  'glibc'
+  'gnutls'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libcups'
+  'libdrm'
+  'libpulse'
+  'libx11'
+  'libxcb'
+  'libxcomposite'
+  'libxdamage'
+  'libxext'
+  'libxfixes'
+  'libxkbcommon'
+  'libxrandr'
+  'mesa'
+  'nspr'
+  'nss'
+  'pango'
+  'procps-ng'
+  'systemd-libs'
+  'util-linux'
+  'wayland'
+)
+optdepends=(
+  'pipewire: per-track dynamic sample-rate switching via clock.allowed-rates'
+  'pipewire-pulse: PulseAudio compatibility layer for PipeWire'
+  'libsecret: desktop keyring integration'
+  'libnotify: desktop track notifications'
+)
+provides=('apple-music-wine-engine-aio')
+conflicts=('apple-music-wine-engine-aio')
+options=('!strip' '!debug')
+source=("AppleMusicWineEngineAIO-${_appver}-linux-x86_64.AppImage::${url}/releases/download/v${_appver}/AppleMusicWineEngineAIO-${_appver}-linux-x86_64.AppImage")
+noextract=("AppleMusicWineEngineAIO-${_appver}-linux-x86_64.AppImage")
+sha256sums=('SKIP')
+
+prepare() {
+  local appimage="${srcdir}/AppleMusicWineEngineAIO-${_appver}-linux-x86_64.AppImage"
+  chmod +x "${appimage}"
+  rm -rf "${srcdir}/squashfs-root"
+  (cd "${srcdir}" && "${appimage}" --appimage-extract >/dev/null)
+
+  # Defense in depth: ensure zero proprietary Apple/Microsoft files are present.
+  local leaked
+  leaked="$(find "${srcdir}/squashfs-root/resources" -type f \( \
+    -iname '*.msix' -o -iname '*.msixbundle' -o -iname '*.appx' -o -iname '*.appxbundle' \
+    -o -iname '*.nupkg' -o -iname '*.cer' -o -iname 'amp.services.dll' \
+    -o -iname 'amplibraryagent.exe' -o -iname 'vc_redist.x64.exe' \
+  \) -print)"
+  if [ -n "${leaked}" ]; then
+    echo "error: forbidden proprietary file(s) found in AppImage: ${leaked}" >&2
+    return 1
+  fi
+}
+
+package() {
+  local root="${srcdir}/squashfs-root"
+
+  install -dm755 "${pkgdir}/usr/lib/apple-music-wine-engine-aio"
+  cp -a "${root}/." "${pkgdir}/usr/lib/apple-music-wine-engine-aio/"
+  rm -rf \
+    "${pkgdir}/usr/lib/apple-music-wine-engine-aio/AppRun" \
+    "${pkgdir}/usr/lib/apple-music-wine-engine-aio/.DirIcon" \
+    "${pkgdir}/usr/lib/apple-music-wine-engine-aio/usr" \
+    "${pkgdir}/usr/lib/apple-music-wine-engine-aio/apple-music-wine-engine-aio.desktop" \
+    "${pkgdir}/usr/lib/apple-music-wine-engine-aio/apple-music-wine-engine-aio.png"
+
+  if [ -f "${pkgdir}/usr/lib/apple-music-wine-engine-aio/chrome-sandbox" ]; then
+    chmod 4755 "${pkgdir}/usr/lib/apple-music-wine-engine-aio/chrome-sandbox"
+  fi
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /usr/lib/apple-music-wine-engine-aio/apple-music-wine-engine-aio \
+    "${pkgdir}/usr/bin/apple-music-wine-engine-aio"
+
+  install -Dm644 "${root}/apple-music-wine-engine-aio.desktop" \
+    "${pkgdir}/usr/share/applications/apple-music-wine-engine-aio.desktop"
+  sed -i \
+    -e 's|^Exec=AppRun |Exec=/usr/bin/apple-music-wine-engine-aio |' \
+    -e '/^X-AppImage-Version=/d' \
+    "${pkgdir}/usr/share/applications/apple-music-wine-engine-aio.desktop"
+
+  if [ -d "${root}/usr/share/icons/hicolor" ]; then
+    local icon size
+    for icon in "${root}"/usr/share/icons/hicolor/*/apps/apple-music-wine-engine-aio.png; do
+      [ -f "${icon}" ] || continue
+      size="$(basename "$(dirname "$(dirname "${icon}")")")"
+      install -Dm644 "${icon}" \
+        "${pkgdir}/usr/share/icons/hicolor/${size}/apps/apple-music-wine-engine-aio.png"
+    done
+  fi
+
+  install -Dm644 "${root}/resources/engine/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${root}/resources/engine/NOTICE.md" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE.md"
+  if [ -f "${root}/LICENSE.electron.txt" ]; then
+    install -Dm644 "${root}/LICENSE.electron.txt" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE.electron.txt"
+  fi
+}

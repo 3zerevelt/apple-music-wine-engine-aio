@@ -1,0 +1,7 @@
+{
+  "name": "apple-music-wine-engine-aio-setup",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LGPL-2.1-or-later",
+  "main": "main.js"
+}

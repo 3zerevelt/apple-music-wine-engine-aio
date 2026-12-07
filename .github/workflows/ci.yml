@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_live_agent_smoke:
+        description: "Run upstream Sidra live music.apple.com + mock-daemon Electron smoke test (Xvfb)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Pin Verification
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - uses: freerangebytes/setup-actionlint@v0.1.2
+
+      - name: Lint GitHub Actions workflows
+        run: actionlint -color
+
+      - name: Verify versions.json and MSIX ABI contract consistency
+        run: |
+          python3 scripts/check-versions.py
+          python3 scripts/audit-msix-abi.py --verify-contract
+          python3 -m unittest -v scripts/test-audit-msix-abi.py
+
+      - name: Lint shell scripts
+        run: |
+          sh -n packaging/bin/launcher.sh packaging/flatpak/flatpak-launcher.sh packaging/agent/bin/amd packaging/agent/bin/amd-env.sh packaging/agent/bin/amd-signin packaging/agent/bin/amctl
+          bash -n scripts/build-engine.sh scripts/build-wine.sh scripts/build-setup.sh scripts/build-appimage.sh scripts/build-flatpak.sh scripts/test-mock-daemon.sh scripts/update-packaging.sh scripts/distro-container-check.sh scripts/test-distros.sh packaging/aur/PKGBUILD
+          shellcheck -x -P SCRIPTDIR -S warning \
+            scripts/build-engine.sh \
+            scripts/build-wine.sh \
+            scripts/build-setup.sh \
+            scripts/build-appimage.sh \
+            scripts/build-flatpak.sh \
+            scripts/test-mock-daemon.sh \
+            scripts/update-packaging.sh \
+            scripts/distro-container-check.sh \
+            scripts/test-distros.sh \
+            packaging/bin/launcher.sh \
+            packaging/flatpak/flatpak-launcher.sh \
+            packaging/agent/bin/amd \
+            packaging/agent/bin/amd-signin \
+            packaging/agent/bin/amctl
+          shellcheck -s sh -S warning packaging/agent/bin/amd-env.sh
+
+      - name: Python, JS, & mock daemon syntax
+        run: |
+          python3 -m py_compile scripts/*.py upstream/wine-engine/tools/*.py
+          node --check packaging/afterPack.cjs packaging/electron-builder.cjs packaging/setup-ui/main.js packaging/setup-ui/preload.js packaging/setup-ui/renderer.js upstream/wine-engine/test/mock-daemon.mjs
+
+  build-engine:
+    name: Build LGPL Engine Bundle (Debian 12 ELF + Ubuntu 24.04 Wine SDK)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Read build pins from versions.json
+        id: pins
+        run: |
+          python3 - <<'PYEOF' >> "$GITHUB_OUTPUT"
+          import json
+          v = json.load(open("versions.json", encoding="utf-8"))
+          print(f"glibc_max={v['build']['glibc_max']}")
+          print(f"wine_branch={v['build']['wine']['branch']}")
+          print(f"wine_version={v['build']['wine']['apt_version']}")
+          PYEOF
+
+      - name: Cache Docker Buildx layers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: engine-builder-v2-${{ hashFiles('containers/engine-builder.Containerfile', 'upstream/wine-engine/requirements.txt', 'versions.json') }}
+          restore-keys: |
+            engine-builder-v2-
+
+      - name: Build Debian 12 ELF and Ubuntu 24.04 PE builder images
+        run: |
+          docker buildx create --name aio-builder --driver docker-container --use
+          elf_cache_from=""
+          if [ -f /tmp/.buildx-cache/elf/index.json ]; then
+            elf_cache_from="--cache-from type=local,src=/tmp/.buildx-cache/elf"
+          fi
+          pe_cache_from=""
+          if [ -f /tmp/.buildx-cache/pe/index.json ]; then
+            pe_cache_from="--cache-from type=local,src=/tmp/.buildx-cache/pe"
+          fi
+          mkdir -p /tmp/.buildx-cache-new/elf /tmp/.buildx-cache-new/pe
+          # shellcheck disable=SC2086
+          docker buildx build \
+            --file containers/engine-builder.Containerfile \
+            --target elf-builder \
+            $elf_cache_from \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new/elf,mode=max \
+            --tag aio-elf-builder:ci \
+            --load \
+            .
+          # shellcheck disable=SC2086
+          docker buildx build \
+            --file containers/engine-builder.Containerfile \
+            --target pe-builder \
+            --build-arg "WINE_BRANCH=${{ steps.pins.outputs.wine_branch }}" \
+            --build-arg "WINE_VERSION=${{ steps.pins.outputs.wine_version }}" \
+            $pe_cache_from \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new/pe,mode=max \
+            --tag aio-pe-builder:ci \
+            --load \
+            .
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+      - name: Cache NuGet WinRT metadata (build-time only)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/wine-engine/metadata
+          key: metadata-${{ hashFiles('upstream/wine-engine/tools/fetch-metadata.sh') }}
+
+      - name: Compile libampulse.so in Debian 12 container (glibc <= 2.36)
+        run: |
+          mkdir -p "${{ github.workspace }}/build/elf"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            aio-elf-builder:ci \
+            scripts/build-engine.sh \
+              --libampulse-only /workspace/build/elf/libampulse.so \
+              --max-glibc "${{ steps.pins.outputs.glibc_max }}"
+
+      - name: Compile PE shims/wrapper and assemble bundle in Ubuntu 24.04 container
+        run: |
+          mkdir -p "${{ github.workspace }}/.cache/wine-engine"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            aio-pe-builder:ci \
+            scripts/build-engine.sh \
+              --cache-dir /workspace/.cache/wine-engine \
+              --libampulse /workspace/build/elf/libampulse.so \
+              --max-glibc "${{ steps.pins.outputs.glibc_max }}"
+
+      - name: Verify bundle integrity and clean submodules
+        run: |
+          test -z "$(git -C upstream/wine-engine status --porcelain)"
+          (cd dist/engine && sha256sum -c SHA256SUMS)
+          python3 - <<'PYEOF'
+          import json, sys
+          m = json.load(open("dist/engine/manifest.json", encoding="utf-8"))
+          assert m["complete"] is True, "expected complete engine bundle"
+          required = {
+              "bin/amd.exe",
+              "bin/addroot.exe",
+              "lib/libampulse.so",
+              "shims/app/ampkg.dll",
+              "shims/system32/amshim.dll",
+              "shims/system32/amps.dll",
+              "shims/system32/amcertreq.dll",
+              "shims/system32/webauthn.dll",
+              "shims/system32/bcp47mrm.dll",
+              "data/classes.txt",
+              "data/amshim.reg",
+              "data/known-build.txt",
+              "LICENSE",
+              "NOTICE.md",
+          }
+          missing = sorted(required - set(m["files"]))
+          assert not missing, f"missing bundle files: {missing}"
+          print(json.dumps(m, indent=2))
+          PYEOF
+
+      - name: Upload LGPL engine bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: apple-music-engine-linux-x64
+          path: |
+            dist/apple-music-engine-linux-x64.tar.gz
+            dist/engine/manifest.json
+            dist/engine/SHA256SUMS
+          retention-days: 14
+
+  build-setup:
+    name: Build & Test Static Setup Helper (musl)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install musl-tools and Rust musl target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tools/aio-setup/target
+          key: cargo-aio-setup-musl-${{ hashFiles('tools/aio-setup/Cargo.lock') }}
+          restore-keys: |
+            cargo-aio-setup-musl-
+
+      - name: Run aio-setup unit tests
+        run: cargo test --manifest-path tools/aio-setup/Cargo.toml --locked
+
+      - name: Build static x86_64-unknown-linux-musl binary and audit ELF
+        run: bash scripts/build-setup.sh --target x86_64-unknown-linux-musl --require-static --no-tarball
+
+      - name: Upload static aio-setup for smoke test
+        uses: actions/upload-artifact@v7
+        with:
+          name: aio-setup-ci
+          path: dist/setup/bin/aio-setup
+          retention-days: 7
+
+  mock-daemon-smoke:
+    name: Mock-Daemon & Launcher Integration Smoke Test
+    needs: [build-setup]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: upstream/sidra/.nvmrc
+
+      - name: Download static aio-setup
+        uses: actions/download-artifact@v8
+        with:
+          name: aio-setup-ci
+          path: dist/setup/bin
+
+      - name: Run offline mock-daemon, amctl, amd retry/redaction, and launcher smoke test
+        run: |
+          chmod +x dist/setup/bin/aio-setup
+          bash scripts/test-mock-daemon.sh --setup-bin dist/setup/bin/aio-setup --require-setup-bin
+
+  nix-check:
+    name: Nix Flake Evaluation & aio-setup Build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Check flake outputs
+        run: nix flake check --no-build --print-build-logs
+
+      - name: Build and verify aio-setup via Nix flake
+        run: |
+          nix build .#aio-setup --print-build-logs
+          ./result/bin/aio-setup --version
+
+  sidra-check:
+    name: Sidra Type-Check & Unit Tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: upstream/sidra/.nvmrc
+          cache: npm
+          cache-dependency-path: upstream/sidra/package-lock.json
+
+      - name: Install Sidra dependencies (no Electron binary download)
+        working-directory: upstream/sidra
+        run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+      - name: Type-check Sidra
+        working-directory: upstream/sidra
+        # Note: tsconfig.test.json currently fails upstream at test/agentRetry.test.ts:273 (TS2339) on sidra@386a827.
+        run: npx tsc --noEmit
+
+      - name: Run Sidra unit tests
+        working-directory: upstream/sidra
+        run: npm test
+
+  agent-smoke-live:
+    name: Live Sidra + Mock-Daemon Electron Smoke (workflow_dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_agent_smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: upstream/sidra/.nvmrc
+          cache: npm
+          cache-dependency-path: upstream/sidra/package-lock.json
+
+      - name: Install Xvfb and Electron runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0
+
+      - name: Cache CastLabs Electron binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/electron
+          key: electron-smoke-linux-x64-${{ hashFiles('upstream/sidra/package-lock.json') }}
+
+      - name: Install Sidra dependencies
+        working-directory: upstream/sidra
+        run: npm ci
+
+      - name: Run upstream Sidra agent-smoke.sh under Xvfb
+        env:
+          AM_AGENT_DIR: ${{ github.workspace }}/upstream/wine-engine
+          SMOKE_ELECTRON_ARGS: "--no-sandbox --disable-gpu --ozone-platform=x11"
+        run: xvfb-run -a -s "-screen 0 1280x800x24" sh upstream/sidra/test/agent-smoke.sh

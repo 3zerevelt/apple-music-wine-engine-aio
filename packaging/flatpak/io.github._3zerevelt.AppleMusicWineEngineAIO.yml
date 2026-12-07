@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Prototype Flatpak manifest for Apple Music Wine Engine AIO.
+# Assembled by scripts/build-flatpak.sh from a prebuilt AppImage extract (zero
+# proprietary Apple/Microsoft binaries; first-run wizard fetches & verifies them).
+
+id: io.github._3zerevelt.AppleMusicWineEngineAIO
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+base: org.electronjs.Electron2.BaseApp
+base-version: '25.08'
+separate-locales: false
+command: apple-music-wine-engine-aio
+build-options:
+  strip: false
+  no-debuginfo: true
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --filesystem=xdg-run/pipewire-0
+  - --filesystem=xdg-config/pipewire:ro
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+  - --own-name=org.mpris.MediaPlayer2.applemusicwineengineaio
+  - --env=XCURSOR_PATH=/run/host/user-share/icons:/run/host/share/icons
+
+modules:
+  - name: apple-music-wine-engine-aio
+    buildsystem: simple
+    build-commands:
+      - |
+        set -eu
+        # Defense in depth: guarantee zero proprietary Apple/Microsoft files enter /app.
+        leaked="$(find squashfs-root/resources -type f \( \
+          -iname '*.msix' -o -iname '*.msixbundle' -o -iname '*.appx' -o -iname '*.appxbundle' \
+          -o -iname '*.nupkg' -o -iname '*.cer' -o -iname 'amp.services.dll' \
+          -o -iname 'amplibraryagent.exe' -o -iname 'vc_redist.x64.exe' \
+        \) -print)"
+        if [ -n "$leaked" ]; then
+          echo "error: forbidden proprietary file(s) found: $leaked" >&2
+          exit 1
+        fi
+
+        install -dm755 /app/lib/apple-music-wine-engine-aio
+        cp -a squashfs-root/. /app/lib/apple-music-wine-engine-aio/
+        rm -rf \
+          /app/lib/apple-music-wine-engine-aio/AppRun \
+          /app/lib/apple-music-wine-engine-aio/.DirIcon \
+          /app/lib/apple-music-wine-engine-aio/usr \
+          /app/lib/apple-music-wine-engine-aio/chrome-sandbox \
+          /app/lib/apple-music-wine-engine-aio/apple-music-wine-engine-aio.desktop \
+          /app/lib/apple-music-wine-engine-aio/apple-music-wine-engine-aio.png
+
+        install -Dm755 flatpak-launcher.sh /app/bin/apple-music-wine-engine-aio
+
+        install -Dm644 squashfs-root/apple-music-wine-engine-aio.desktop \
+          /app/share/applications/io.github._3zerevelt.AppleMusicWineEngineAIO.desktop
+        sed -i \
+          -e 's|^Exec=AppRun |Exec=apple-music-wine-engine-aio |' \
+          -e 's|^Icon=.*|Icon=io.github._3zerevelt.AppleMusicWineEngineAIO|' \
+          -e '/^X-AppImage-Version=/d' \
+          /app/share/applications/io.github._3zerevelt.AppleMusicWineEngineAIO.desktop
+
+        if [ -d squashfs-root/usr/share/icons/hicolor ]; then
+          for icon in squashfs-root/usr/share/icons/hicolor/*/apps/apple-music-wine-engine-aio.png; do
+            [ -f "$icon" ] || continue
+            size="$(basename "$(dirname "$(dirname "$icon")")")"
+            install -Dm644 "$icon" \
+              "/app/share/icons/hicolor/${size}/apps/io.github._3zerevelt.AppleMusicWineEngineAIO.png"
+          done
+        fi
+
+        install -Dm644 io.github._3zerevelt.AppleMusicWineEngineAIO.metainfo.xml \
+          /app/share/metainfo/io.github._3zerevelt.AppleMusicWineEngineAIO.metainfo.xml
+
+        install -Dm644 squashfs-root/resources/engine/LICENSE \
+          /app/share/licenses/apple-music-wine-engine-aio/LICENSE
+        install -Dm644 squashfs-root/resources/engine/NOTICE.md \
+          /app/share/licenses/apple-music-wine-engine-aio/NOTICE.md
+        if [ -f squashfs-root/LICENSE.electron.txt ]; then
+          install -Dm644 squashfs-root/LICENSE.electron.txt \
+            /app/share/licenses/apple-music-wine-engine-aio/LICENSE.electron.txt
+        fi
+    sources:
+      - type: dir
+        path: stage
+      - type: file
+        path: flatpak-launcher.sh
+      - type: file
+        path: io.github._3zerevelt.AppleMusicWineEngineAIO.metainfo.xml

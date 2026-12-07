@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<component type="desktop-application">
+  <id>io.github._3zerevelt.AppleMusicWineEngineAIO</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LGPL-2.1-or-later</project_license>
+  <name>Apple Music Wine Engine AIO</name>
+  <summary>Unofficial all-in-one Linux package for Apple Music Wine Engine and Sidra</summary>
+  <description>
+    <p>
+      Apple Music Wine Engine AIO packages upstream wine-engine-for-apple-music
+      and Sidra alongside a stripped pure-WoW64 Wine runtime and a guided
+      first-run setup wizard to stream Apple Music Lossless and Hi-Res Lossless
+      audio on Linux.
+    </p>
+    <p>
+      No proprietary Apple or Microsoft binaries are bundled; on first run the
+      setup wizard downloads and verifies the user's own official Windows Store
+      package and runtime dependencies into an application-owned data directory.
+    </p>
+  </description>
+  <developer id="io.github._3zerevelt">
+    <name>Apple Music Wine Engine AIO Contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/3zerevelt/apple-music-wine-engine-aio</url>
+  <url type="bugtracker">https://github.com/3zerevelt/apple-music-wine-engine-aio/issues</url>
+  <launchable type="desktop-id">io.github._3zerevelt.AppleMusicWineEngineAIO.desktop</launchable>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0-dev" date="2026-12-07" />
+  </releases>
+</component>

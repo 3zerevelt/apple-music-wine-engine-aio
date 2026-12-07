@@ -1,0 +1,8 @@
+[submodule "upstream/wine-engine"]
+	path = upstream/wine-engine
+	url = https://github.com/Terrails/wine-engine-for-apple-music.git
+	branch = main
+[submodule "upstream/sidra"]
+	path = upstream/sidra
+	url = https://github.com/Terrails/sidra.git
+	branch = wine-engine

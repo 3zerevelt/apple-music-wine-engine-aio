@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Talk to the running Apple Music Wine Engine AIO wrapper service (AM_PREFIX / AM_PORT / AM_WAIT).
+# Derived from upstream/wine-engine/bin/amctl for bundled AppImage paths.
+# usage: amctl status | pause | resume | stop | next | previous | quit
+#        amctl play <songId> <albumId> [storefront]   (the album, starting at the song)
+#        amctl play-single <songId> <albumId> [storefront]   |   amctl play-album <albumId> [storefront]
+#        amctl seek <ms>   |   amctl volume <0..1>   |   amctl quality aac|lossless|hires
+#        amctl enqueue <songId> <albumId> [storefront [next|end]]   |   amctl dequeue [queueItemId]
+#        amctl crossfade on|off [seconds 1..12]   |   amctl autoplay on|off   |   amctl atmos auto|on|off
+#        amctl queue [historyCount]   |   amctl move <queueItemId[,id...]> before|after <queueItemId>
+#        amctl shuffle off|tracks|albums   |   amctl repeat off|all|one
+#        amctl lyrics [songId]   |   amctl wait <rev> [ms]
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=amd-env.sh
+. "$ROOT/bin/amd-env.sh"
+
+PORT=${AM_PORT:-7654}
+usage() { sed -n '5,13s/^# //p' "$(readlink -f "$0")"; exit 2; }
+[ -n "${1:-}" ] || usage
+WAIT=${AM_WAIT:-0}
+case "$WAIT" in ''|*[!0-9]*) echo "AM_WAIT must be whole seconds" >&2; exit 2 ;; esac
+END=$(( $(date +%s) + WAIT ))
+ERR=$(mktemp) || exit 1
+trap 'rm -f "$ERR"' EXIT
+
+call() {
+    while :; do
+        TOKEN=$(am_token)
+        if [ -z "$TOKEN" ]; then
+            [ "$(date +%s)" -lt "$END" ] && { sleep 1; continue; }
+            echo "no token file: is the service running?" >&2; return 1
+        fi
+        body=$(curl -sS --fail-with-body -m 70 -X "$1" -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT$2" 2>"$ERR")
+        rc=$?
+        retry=0
+        case $rc in
+            7) retry=1 ;;
+            22) case $body in
+                    *'player not ready'*) retry=1 ;;
+                    *'service is quitting'*) retry=1 ;;
+                    *'wrong token'*) retry=1 ;;
+                esac ;;
+        esac
+        [ "$retry" = 1 ] && [ "$(date +%s)" -lt "$END" ] && { sleep 1; continue; }
+        cat "$ERR" >&2; printf '%s\n' "$body"; return "$rc"
+    done
+}
+
+case "$1" in
+    status) call GET /status ;;
+    pause|resume|stop|next|previous|quit) call POST "/$1" ;;
+    play) call POST "/play?song=$2&album=$3${4:+&storefront=$4}" ;;
+    play-single) call POST "/play?song=$2&album=$3${4:+&storefront=$4}&queue=single" ;;
+    play-album) call POST "/play?album=$2${3:+&storefront=$3}" ;;
+    seek) call POST "/seek?ms=$2" ;;
+    quality) call POST "/quality?q=$2" ;;
+    atmos) call POST "/atmos?mode=$2" ;;
+    volume) call POST "/volume?v=$2" ;;
+    enqueue) call POST "/enqueue?song=$2&album=$3${4:+&storefront=$4}${5:+&at=$5}" ;;
+    dequeue) call POST "/dequeue${2:+?id=$2}" ;;
+    lyrics) call GET "/lyrics${2:+?song=$2}" ;;
+    wait) call GET "/status?wait=${3:-25000}&rev=$2" ;;
+    queue) call GET "/queue${2:+?history=$2}" ;;
+    move)
+        case "${3:-}" in before|after) ;; *) usage ;; esac
+        call POST "/move?id=$2&$3=$4" ;;
+    shuffle|repeat) call POST "/$1?mode=$2" ;;
+    crossfade|autoplay)
+        case "${2:-}" in on) v=1 ;; off) v=0 ;; *) usage ;; esac
+        if [ "$1" = crossfade ]; then call POST "/crossfade?on=$v${3:+&s=$3}"; else call POST "/autoplay?on=$v"; fi ;;
+    *) usage ;;
+esac

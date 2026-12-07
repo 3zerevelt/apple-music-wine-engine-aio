@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Bundled interactive sign-in helper (amd.exe signin) for Apple Music Wine Engine AIO.
+# Runs strictly against the bundled Wine runtime and prebuilt LGPL engine artifacts.
+# usage: amd-signin [seconds=900]     log: $AM_LOG_DIR/signin.log (stays on this machine)
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# shellcheck source=amd-env.sh
+. "$ROOT/bin/amd-env.sh"
+
+set -e
+if am_busy || ! am_lock 0; then
+    echo "error: the service, the agent or another script is running in $AM_PREFIX; stop it first: amctl quit" >&2
+    exit 1
+fi
+am_need_app
+am_logs
+am_clean_session
+am_install amd.exe
+
+cd "$APPDIR"
+unset AM_OSLOG_ARGS AM_DIALOG_AUTO AM_TEST_USER AM_TEST_PASS
+set +e
+AM_ACCEPT_WELCOME=1 WINEDEBUG=err timeout "${1:-900}" "$WINE" amd.exe signin >"$LOGS/signin.log" 2>&1 9>&-
+rc=$?
+echo "exit=$rc (0 = signed in)"
+"$WINESERVER" -k 2>/dev/null 9>&-
+exit "$rc"

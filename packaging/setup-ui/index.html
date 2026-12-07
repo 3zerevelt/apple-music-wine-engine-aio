@@ -1,0 +1,342 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self'; script-src 'self';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Apple Music Wine Engine AIO - Setup</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="brand">
+          <div class="badge" aria-hidden="true">♪</div>
+          <div>
+            <h1>Apple Music Wine Engine AIO</h1>
+            <p class="subtitle" id="header-subtitle">First-Run Lossless Engine Setup</p>
+          </div>
+        </div>
+        <ol class="stepper" id="stepper" aria-label="Setup steps">
+          <li data-step="welcome" class="active">1. Welcome</li>
+          <li data-step="install">2. Install</li>
+          <li data-step="signin">3. Sign In</li>
+          <li data-step="ready">4. Ready</li>
+        </ol>
+      </header>
+
+      <main class="content">
+        <!-- Step 1: Welcome -->
+        <section id="view-welcome" class="view active">
+          <h2>Set up the official Apple Music engine</h2>
+          <p class="lead">
+            To respect Apple and Microsoft licensing, proprietary runtime files
+            are downloaded directly from their official servers into your local
+            user folder and cryptographically verified before installation.
+          </p>
+
+          <ul class="card-list">
+            <li>
+              <strong>Apple Music for Windows (<span id="ver-am">…</span>)</strong>
+              <span>~<span id="size-am">437</span> MB - direct Microsoft Store FE3 download, SHA-256 &amp; Authenticode verified</span>
+            </li>
+            <li>
+              <strong>Microsoft VC++ 2022 x64 Runtime (<span id="ver-vc">…</span>)</strong>
+              <span>~25 MB - SHA-256 verified, native CAB extraction (no winetricks)</span>
+            </li>
+            <li>
+              <strong>Apple Root CA Certificate</strong>
+              <span>SHA-256 verified - required for Apple ID authentication</span>
+            </li>
+          </ul>
+
+          <div class="meta-row">
+            <span>Prefix location:</span>
+            <code id="prefix-path">…</code>
+          </div>
+
+          <div id="local-file-banner" class="pill hidden">
+            <span>Local package: <strong id="local-file-name"></strong></span>
+            <button id="btn-clear-local" class="link-btn" type="button">Clear</button>
+          </div>
+
+          <details class="advanced">
+            <summary>Advanced options</summary>
+            <label class="checkbox-row">
+              <input type="checkbox" id="chk-allow-untested" />
+              <span>Allow untested Apple Music version if Microsoft retired the pinned build</span>
+            </label>
+          </details>
+
+          <div id="welcome-error" class="alert error hidden"></div>
+
+          <div class="actions">
+            <button id="btn-pick-local" class="btn secondary" type="button">
+              Use Local .msix / .msixbundle…
+            </button>
+            <button id="btn-start-install" class="btn primary" type="button">
+              Download &amp; Set Up
+            </button>
+          </div>
+        </section>
+
+        <!-- Step 2: Install Progress -->
+        <section id="view-install" class="view">
+          <div class="stage-head">
+            <span id="stage-counter" class="stage-counter">Step 1 of 8</span>
+            <h2 id="stage-title">Preparing setup…</h2>
+          </div>
+
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+            <div id="progress-bar" class="progress-bar indeterminate"></div>
+          </div>
+          <div id="progress-detail" class="progress-detail">Starting…</div>
+
+          <div class="log-box" id="install-log" aria-live="polite"></div>
+
+          <div id="install-error" class="alert error hidden"></div>
+
+          <div class="actions">
+            <button id="btn-install-back" class="btn secondary hidden" type="button">
+              Back / Pick Local File
+            </button>
+            <button id="btn-install-retry" class="btn primary hidden" type="button">
+              Retry Download
+            </button>
+            <button id="btn-install-cancel" class="btn secondary" type="button">
+              Cancel
+            </button>
+          </div>
+        </section>
+
+        <!-- Step 3: AuthKitWin Sign-In -->
+        <section id="view-signin" class="view">
+          <h2>Sign in to the lossless audio engine</h2>
+          <p class="lead">
+            Click below to open Apple's native sign-in dialogs (Apple ID and
+            two-factor code). You only need to do this once per machine.
+          </p>
+
+          <div class="alert info">
+            <strong>Good to know:</strong> The lossless audio engine and the
+            Apple Music web UI keep separate sessions. After launching, sign in
+            on the web page too, and if your Apple ID region is outside the US,
+            switch to your country storefront before playing.
+          </div>
+
+          <div id="signin-status" class="signin-status hidden">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="signin-status-text">Waiting for Apple ID sign-in window…</span>
+          </div>
+
+          <div id="signin-error" class="alert error hidden"></div>
+
+          <div class="actions">
+            <button id="btn-skip-signin" class="btn secondary" type="button">
+              Skip for Now
+            </button>
+            <button id="btn-start-signin" class="btn primary" type="button">
+              Sign In with Apple ID
+            </button>
+          </div>
+        </section>
+
+        <!-- Step 4: Ready -->
+        <section id="view-ready" class="view">
+          <div class="ready-check" aria-hidden="true">✓</div>
+          <h2>Everything is ready</h2>
+          <p class="lead">
+            Your sandboxed lossless Apple Music engine is configured and verified.
+          </p>
+
+          <ul class="card-list compact">
+            <li>
+              <strong>Apple Music Engine</strong>
+              <span id="ready-am-ver">Installed</span>
+            </li>
+            <li>
+              <strong>Bundled Wine Runtime</strong>
+              <span id="ready-wine-ver">Ready</span>
+            </li>
+            <li>
+              <strong>Engine Session</strong>
+              <span id="ready-signin-state">Signed in</span>
+            </li>
+            <li>
+              <strong>Sample-Rate Matching</strong>
+              <span id="ready-audio-state">Detecting…</span>
+            </li>
+          </ul>
+
+          <div class="actions">
+            <button id="btn-ready-settings" class="btn secondary" type="button">
+              Audio &amp; Engine Settings…
+            </button>
+            <button id="btn-launch" class="btn primary" type="button">
+              Launch Apple Music
+            </button>
+          </div>
+        </section>
+
+        <!-- Standalone View: Audio & Engine Settings (--settings) -->
+        <section id="view-settings" class="view">
+          <h2>Audio &amp; Engine Settings</h2>
+          <p class="lead">
+            Configure bit-perfect PipeWire sample-rate matching (upstream
+            <code>AM_AUDIO_RATE=track</code>) and engine session maintenance.
+          </p>
+
+          <ul class="card-list">
+            <li>
+              <strong>Detected Audio Server</strong>
+              <span id="settings-audio-summary">Checking…</span>
+            </li>
+            <li>
+              <strong>Effective Sample-Rate Switching</strong>
+              <span id="settings-audio-effective">…</span>
+            </li>
+          </ul>
+
+          <div id="settings-audio-warn" class="alert warn hidden"></div>
+          <div id="settings-audio-hint" class="alert info hidden"></div>
+
+          <div class="form-group">
+            <label for="sel-dynamic-rate">Dynamic sample-rate matching</label>
+            <select id="sel-dynamic-rate" class="select">
+              <option value="auto">Auto - enable only on multi-rate PipeWire (Recommended)</option>
+              <option value="on">Always On - force per-track WASAPI switching</option>
+              <option value="off">Off - always use audio server's default mix rate</option>
+            </select>
+          </div>
+
+          <div id="settings-feedback" class="alert info hidden"></div>
+          <div id="settings-error" class="alert error hidden"></div>
+
+          <div class="inline-actions">
+            <button id="btn-settings-signin" class="btn secondary small" type="button">
+              Re-Sign In
+            </button>
+            <button id="btn-settings-clean" class="btn secondary small" type="button">
+              Clean Wine Session
+            </button>
+            <button id="btn-settings-reinstall" class="btn secondary small" type="button">
+              Repair / Re-Install Engine
+            </button>
+          </div>
+
+          <div class="actions">
+            <button id="btn-settings-close" class="btn secondary" type="button">
+              Close
+            </button>
+            <button id="btn-settings-launch" class="btn primary" type="button">
+              Launch Apple Music
+            </button>
+          </div>
+        </section>
+
+        <!-- Standalone View: MSIX Version Mismatch (mismatch) -->
+        <section id="view-mismatch" class="view">
+          <h2>Apple Music version update available</h2>
+          <p class="lead">
+            The Apple Music build installed in your prefix differs from the
+            pinned version this launcher's compatibility shims were verified against.
+          </p>
+
+          <ul class="card-list compact">
+            <li>
+              <strong>Installed in Prefix</strong>
+              <span id="mismatch-installed">…</span>
+            </li>
+            <li>
+              <strong>Expected by Launcher</strong>
+              <span id="mismatch-expected">…</span>
+            </li>
+          </ul>
+
+          <div class="alert info">
+            Updating replaces only the Apple Music binaries and re-applies
+            compatibility patches. Your Apple ID sign-in and preferences are kept.
+          </div>
+
+          <div id="mismatch-error" class="alert error hidden"></div>
+
+          <div class="actions wrap">
+            <button id="btn-mismatch-keep" class="btn secondary" type="button">
+              Keep Current &amp; Launch
+            </button>
+            <button id="btn-mismatch-local" class="btn secondary" type="button">
+              Pick Local Package…
+            </button>
+            <button id="btn-mismatch-update" class="btn primary" type="button">
+              Update Apple Music Engine
+            </button>
+          </div>
+        </section>
+
+        <!-- Standalone View: Startup Failure & Recovery (--recover) -->
+        <section id="view-recover" class="view">
+          <h2>Lossless engine needs attention</h2>
+          <p class="lead" id="recover-lead">
+            The Apple Music audio engine did not become ready. Use one of the
+            recovery actions below, or copy the sanitized diagnostic log.
+          </p>
+
+          <ul class="card-list compact">
+            <li>
+              <strong>Issue</strong>
+              <span id="recover-reason">Unknown startup failure</span>
+            </li>
+            <li>
+              <strong>Startup Attempts</strong>
+              <span id="recover-attempts">-</span>
+            </li>
+            <li>
+              <strong>Installed Version</strong>
+              <span id="recover-version">-</span>
+            </li>
+          </ul>
+
+          <div id="recover-detail" class="alert error hidden"></div>
+
+          <div class="log-head">
+            <span>Sanitized engine diagnostics (no account tokens or cookies)</span>
+            <button id="btn-recover-copy" class="link-btn" type="button">Copy log</button>
+          </div>
+          <div class="log-box compact-log" id="recover-log" aria-live="polite"></div>
+
+          <div id="recover-feedback" class="alert info hidden"></div>
+
+          <div class="inline-actions">
+            <button id="btn-recover-signin" class="btn secondary small" type="button">
+              Re-Sign In
+            </button>
+            <button id="btn-recover-shims" class="btn secondary small" type="button">
+              Refresh Shims
+            </button>
+            <button id="btn-recover-reinstall" class="btn secondary small" type="button">
+              Re-Install Engine
+            </button>
+            <button id="btn-recover-settings" class="btn secondary small" type="button">
+              Audio Settings
+            </button>
+          </div>
+
+          <div class="actions">
+            <button id="btn-recover-close" class="btn secondary" type="button">
+              Close
+            </button>
+            <button id="btn-recover-clean-launch" class="btn primary" type="button">
+              Clean Wine Session &amp; Retry
+            </button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>
