@@ -70,9 +70,19 @@ impl Drop for DirCleanupGuard {
 }
 
 /// Holds an exclusive `flock` on `$AM_PREFIX/amd.lock` matching `amd-env.sh`.
-/// Rust opens files with `O_CLOEXEC`, so child Wine processes never inherit the lock fd.
+/// Rust opens files with `O_CLOEXEC`, so child Wine processes never inherit the lock fd,
+/// and `Drop` explicitly calls `LOCK_UN` before closing so a concurrently `fork()`'d
+/// child in another thread cannot hold the lock until its `execve()` closes `O_CLOEXEC` fds.
 pub struct PrefixLock {
     _file: File,
+}
+
+impl Drop for PrefixLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 impl PrefixLock {
