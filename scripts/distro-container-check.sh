@@ -141,22 +141,40 @@ done
 
 export APP_DIR STAGE
 
-say "verifying launcher --bundle-info, --status, and bundled Wine 11.23 wineboot --init"
+say "verifying launcher --bundle-info, --status, and bundled Wine wineboot --init"
 su -s /bin/bash aiotest <<'BASHEOF'
 set -euo pipefail
 HOME_TEST="$STAGE/home-base"
 mkdir -p "$HOME_TEST"
 export HOME="$HOME_TEST"
 
-INFO="$("$APP_DIR/apple-music-wine-engine-aio" --bundle-info)"
+EXPECTED_WINE_VER="$(jq -r '.runtime_wine.version // empty' "$APP_DIR/resources/versions.json")"
+if [ -z "$EXPECTED_WINE_VER" ]; then
+    echo "error: missing runtime_wine.version in $APP_DIR/resources/versions.json" >&2
+    exit 1
+fi
+WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+
+INFO_RC=0
+INFO="$("$APP_DIR/apple-music-wine-engine-aio" --bundle-info 2>&1)" || INFO_RC=$?
 printf '%s\n' "$INFO"
-grep -q '^wine_version=wine-11\.' <<<"$INFO"
-grep -q '^setup_version=aio-setup ' <<<"$INFO"
+if [ "$INFO_RC" -ne 0 ]; then
+    echo "error: --bundle-info exited with status $INFO_RC" >&2
+    exit "$INFO_RC"
+fi
+if ! grep -qE "^wine_version=wine-${WINE_VER_ESC}([^0-9]|$)" <<<"$INFO"; then
+    echo "error: expected wine_version matching wine-${EXPECTED_WINE_VER}, got: $(grep '^wine_version=' <<<"$INFO" || echo '<missing>')" >&2
+    exit 1
+fi
+if ! grep -q '^setup_version=aio-setup ' <<<"$INFO"; then
+    echo "error: unexpected setup_version in --bundle-info" >&2
+    exit 1
+fi
 
 STATUS="$(AM_PREFIX="$HOME_TEST/empty-prefix" "$APP_DIR/apple-music-wine-engine-aio" --status --json)"
 jq -e '.needs_setup == true' <<<"$STATUS" >/dev/null
 
-# Verify bundled Wine 11.23 initializes a fresh prefix cleanly on this distro.
+# Verify bundled Wine initializes a fresh prefix cleanly on this distro.
 export WINEPREFIX="$HOME_TEST/wine-smoke"
 export WINEDEBUG=-all
 unset DISPLAY WAYLAND_DISPLAY
@@ -250,13 +268,29 @@ jq -e '(.conflicting_pulse_rules | length) == 1 and (.hint | contains("pulse.fix
 rm -f "$XDG_CONFIG_HOME/pipewire/pipewire-pulse.conf.d/99-test-fix.conf"
 
 # Verify libampulse.so loads cleanly against distro glibc + real pipewire-pulse.
-PRELOAD_INFO="$(LD_PRELOAD="$APP_DIR/resources/engine/lib/libampulse.so" pactl info)"
+PRELOAD_RC=0
+PRELOAD_INFO="$(LD_PRELOAD="$APP_DIR/resources/engine/lib/libampulse.so" pactl info 2>&1)" || PRELOAD_RC=$?
+if [ "$PRELOAD_RC" -ne 0 ]; then
+    printf '%s\n' "$PRELOAD_INFO" >&2
+    echo "error: LD_PRELOAD libampulse.so pactl info exited with $PRELOAD_RC" >&2
+    exit "$PRELOAD_RC"
+fi
+if grep -qiE 'ERROR: ld\.so|cannot be preloaded|undefined symbol' <<<"$PRELOAD_INFO"; then
+    printf '%s\n' "$PRELOAD_INFO" >&2
+    echo "error: ld.so preload error detected for libampulse.so" >&2
+    exit 1
+fi
 grep -qi "PipeWire" <<<"$PRELOAD_INFO"
 
 # Verify headless Electron setup-ui boots, renders, and queries aio-setup over IPC under Xvfb.
+SMOKE_RC=0
 SMOKE_OUT="$(AM_SETUP_SMOKE_EXIT_MS=800 xvfb-run -a -s "-screen 0 1280x800x24" \
-    timeout 45 "$APP_DIR/apple-music-wine-engine-aio" --settings --no-sandbox --disable-gpu --ozone-platform=x11 2>&1)"
+    timeout 45 "$APP_DIR/apple-music-wine-engine-aio" --settings --no-sandbox --disable-gpu --ozone-platform=x11 2>&1)" || SMOKE_RC=$?
 printf '%s\n' "$SMOKE_OUT"
+if [ "$SMOKE_RC" -ne 0 ]; then
+    echo "error: setup-ui smoke test exited with status $SMOKE_RC" >&2
+    exit "$SMOKE_RC"
+fi
 grep -q 'setup-ui: smoke ok (mode=settings, backend=pipewire-dynamic)' <<<"$SMOKE_OUT"
 INNEREOF
 BASHEOF
@@ -297,6 +331,7 @@ trap cleanup EXIT
 
 pipewire >"$SCEN/pipewire.log" 2>&1 &
 pw_pid=$!
+pw_meta=""
 for _ in $(seq 50); do
     pw_meta="$(pw-metadata -n settings 2>/dev/null || true)"
     if grep -q "clock.rate" <<<"$pw_meta"; then
@@ -304,9 +339,15 @@ for _ in $(seq 50); do
     fi
     sleep 0.2
 done
+grep -q "clock.rate" <<<"$pw_meta" || {
+    printf 'pw-metadata output:\n%s\n' "$pw_meta" >&2
+    cat "$SCEN/pipewire.log" >&2
+    exit 1
+}
 
 pipewire-pulse >"$SCEN/pipewire-pulse.log" 2>&1 &
 pwp_pid=$!
+pa_info=""
 for _ in $(seq 50); do
     pa_info="$(pactl info 2>/dev/null || true)"
     if grep -qi "PipeWire" <<<"$pa_info"; then
@@ -314,6 +355,11 @@ for _ in $(seq 50); do
     fi
     sleep 0.2
 done
+grep -qi "PipeWire" <<<"$pa_info" || {
+    printf 'pactl info output:\n%s\n' "$pa_info" >&2
+    cat "$SCEN/pipewire-pulse.log" >&2
+    exit 1
+}
 
 PROBE="$("$APP_DIR/apple-music-wine-engine-aio" --audio-probe --json)"
 printf 'pw-fixed probe: %s\n' "$PROBE"
@@ -381,7 +427,18 @@ jq -e '.backend == "pulseaudio" and .supports_dynamic_rates == false' <<<"$PROBE
 RT_AUTO="$("$APP_DIR/resources/bin/aio-setup" runtime-env)"
 grep -q '^AM_RESOLVED_MIX_RATE_SWITCH=0$' <<<"$RT_AUTO"
 
-PRELOAD_INFO="$(LD_PRELOAD="$APP_DIR/resources/engine/lib/libampulse.so" pactl info)"
+PRELOAD_RC=0
+PRELOAD_INFO="$(LD_PRELOAD="$APP_DIR/resources/engine/lib/libampulse.so" pactl info 2>&1)" || PRELOAD_RC=$?
+if [ "$PRELOAD_RC" -ne 0 ]; then
+    printf '%s\n' "$PRELOAD_INFO" >&2
+    echo "error: LD_PRELOAD libampulse.so pactl info exited with $PRELOAD_RC" >&2
+    exit "$PRELOAD_RC"
+fi
+if grep -qiE 'ERROR: ld\.so|cannot be preloaded|undefined symbol' <<<"$PRELOAD_INFO"; then
+    printf '%s\n' "$PRELOAD_INFO" >&2
+    echo "error: ld.so preload error detected for libampulse.so" >&2
+    exit 1
+fi
 grep -qi "pulseaudio" <<<"$PRELOAD_INFO"
 INNEREOF
 BASHEOF
@@ -407,8 +464,12 @@ BASHEOF
     [ -n "$PKG_FILE" ] || die "makepkg did not produce a package archive"
 
     say "running namcap on PKGBUILD and $(basename "$PKG_FILE")"
-    NAMCAP_OUT="$(namcap "$AUR_DIR/PKGBUILD" "$PKG_FILE" || true)"
+    NAMCAP_RC=0
+    NAMCAP_OUT="$(namcap "$AUR_DIR/PKGBUILD" "$PKG_FILE" 2>&1)" || NAMCAP_RC=$?
     printf '%s\n' "$NAMCAP_OUT"
+    if [ "$NAMCAP_RC" -ne 0 ]; then
+        die "namcap exited with status $NAMCAP_RC"
+    fi
     if grep -qE ' E: ' <<<"$NAMCAP_OUT"; then
         die "namcap reported errors"
     fi
@@ -425,9 +486,25 @@ BASHEOF
 
     su -s /bin/bash aiotest <<'BASHEOF'
 set -euo pipefail
-INFO="$(/usr/bin/apple-music-wine-engine-aio --bundle-info)"
+EXPECTED_WINE_VER="$(jq -r '.runtime_wine.version // empty' /usr/lib/apple-music-wine-engine-aio/resources/versions.json)"
+if [ -z "$EXPECTED_WINE_VER" ]; then
+    echo "error: missing runtime_wine.version in installed resources/versions.json" >&2
+    exit 1
+fi
+WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+
+INFO_RC=0
+INFO="$(/usr/bin/apple-music-wine-engine-aio --bundle-info 2>&1)" || INFO_RC=$?
+printf '%s\n' "$INFO"
+if [ "$INFO_RC" -ne 0 ]; then
+    echo "error: installed --bundle-info exited with status $INFO_RC" >&2
+    exit "$INFO_RC"
+fi
 grep -q '^app_root=/usr/lib/apple-music-wine-engine-aio$' <<<"$INFO"
-grep -q '^wine_version=wine-11\.' <<<"$INFO"
+if ! grep -qE "^wine_version=wine-${WINE_VER_ESC}([^0-9]|$)" <<<"$INFO"; then
+    echo "error: expected installed wine_version matching wine-${EXPECTED_WINE_VER}, got: $(grep '^wine_version=' <<<"$INFO" || echo '<missing>')" >&2
+    exit 1
+fi
 STATUS="$(AM_PREFIX=/tmp/aio-aur-empty /usr/bin/apple-music-wine-engine-aio --status --json)"
 jq -e '.needs_setup == true' <<<"$STATUS" >/dev/null
 BASHEOF

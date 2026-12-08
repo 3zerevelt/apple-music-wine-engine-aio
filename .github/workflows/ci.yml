@@ -38,12 +38,32 @@ jobs:
         run: |
           python3 scripts/check-versions.py
           python3 scripts/audit-msix-abi.py --verify-contract
-          python3 -m unittest -v scripts/test-audit-msix-abi.py
+          python3 -m unittest -v scripts/test-audit-msix-abi.py scripts/test-scripts.py
 
       - name: Lint shell scripts
         run: |
-          sh -n packaging/bin/launcher.sh packaging/flatpak/flatpak-launcher.sh packaging/agent/bin/amd packaging/agent/bin/amd-env.sh packaging/agent/bin/amd-signin packaging/agent/bin/amctl
-          bash -n scripts/build-engine.sh scripts/build-wine.sh scripts/build-setup.sh scripts/build-appimage.sh scripts/build-flatpak.sh scripts/test-mock-daemon.sh scripts/update-packaging.sh scripts/distro-container-check.sh scripts/test-distros.sh packaging/aur/PKGBUILD
+          for f in \
+            packaging/bin/launcher.sh \
+            packaging/flatpak/flatpak-launcher.sh \
+            packaging/agent/bin/amd \
+            packaging/agent/bin/amd-env.sh \
+            packaging/agent/bin/amd-signin \
+            packaging/agent/bin/amctl; do
+            sh -n "$f"
+          done
+          for f in \
+            scripts/build-engine.sh \
+            scripts/build-wine.sh \
+            scripts/build-setup.sh \
+            scripts/build-appimage.sh \
+            scripts/build-flatpak.sh \
+            scripts/test-mock-daemon.sh \
+            scripts/update-packaging.sh \
+            scripts/distro-container-check.sh \
+            scripts/test-distros.sh \
+            packaging/aur/PKGBUILD; do
+            bash -n "$f"
+          done
           shellcheck -x -P SCRIPTDIR -S warning \
             scripts/build-engine.sh \
             scripts/build-wine.sh \

@@ -343,9 +343,14 @@ jobs:
           test -f result/share/icons/hicolor/256x256/apps/apple-music-wine-engine-aio.png
           test -f result/share/licenses/apple-music-wine-engine-aio/LICENSE
           test -f result/share/licenses/apple-music-wine-engine-aio/NOTICE.md
+          EXPECTED_WINE_VER="$(python3 -c 'import json; print(json.load(open("versions.json"))["runtime_wine"]["version"])')"
+          WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
           INFO="$(./result/bin/apple-music-wine-engine-aio --bundle-info)"
           printf '%s\n' "$INFO"
-          grep -q '^wine_version=wine-11\.' <<<"$INFO"
+          grep -qE "^wine_version=wine-${WINE_VER_ESC}([^0-9]|$)" <<<"$INFO" || {
+            echo "error: expected wine_version matching wine-${EXPECTED_WINE_VER}" >&2
+            exit 1
+          }
           grep -q '^setup_version=aio-setup ' <<<"$INFO"
           STATUS="$(AM_PREFIX=/tmp/aio-nix-empty ./result/bin/apple-music-wine-engine-aio --status --json)"
           grep -q '"needs_setup": true' <<<"$STATUS"

@@ -44,17 +44,17 @@ say() { printf '==> %s\n' "$*" >&2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --appimage)
-            [ $# -ge 2 ] || die "--appimage requires a path"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--appimage requires a non-empty path"
             APPIMAGE="$2"
             shift 2
             ;;
         --out-dir)
-            [ $# -ge 2 ] || die "--out-dir requires a path"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--out-dir requires a non-empty path"
             OUT_DIR="$2"
             shift 2
             ;;
         --version)
-            [ $# -ge 2 ] || die "--version requires a value"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--version requires a non-empty value"
             APP_VERSION="$2"
             shift 2
             ;;
@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --report-md)
-            [ $# -ge 2 ] || die "--report-md requires a path"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--report-md requires a non-empty path"
             REPORT_MD="$2"
             shift 2
             ;;
@@ -96,7 +96,17 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(readlink -f "$OUT_DIR")"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aio-flatpak-build.XXXXXX")"
+SMOKE_REMOTE_ADDED=0
+SMOKE_APP_INSTALLED=0
 cleanup() {
+    if [ "$SMOKE_APP_INSTALLED" -eq 1 ]; then
+        flatpak uninstall --user -y "$APP_ID" >/dev/null 2>&1 || true
+        SMOKE_APP_INSTALLED=0
+    fi
+    if [ "$SMOKE_REMOTE_ADDED" -eq 1 ]; then
+        flatpak remote-delete --user --force aio-spike-local >/dev/null 2>&1 || true
+        SMOKE_REMOTE_ADDED=0
+    fi
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -151,9 +161,29 @@ if [ "$DO_SMOKE" -eq 0 ]; then
     exit 0
 fi
 
+# Resolve actual runtime/Wine/Electron versions for the probe summary.
+FLATPAK_RUNTIME_VER="$(sed -n "s/^runtime-version:[[:space:]]*['\"]\?\([^'\"]*\)['\"]\?$/\1/p" "$FLATPAK_SRC_DIR/$APP_ID.yml" | head -n 1)"
+FLATPAK_RUNTIME_VER="${FLATPAK_RUNTIME_VER:-unknown}"
+BUNDLED_VERSIONS_JSON="$WORK_DIR/ctx/stage/squashfs-root/resources/versions.json"
+[ -f "$BUNDLED_VERSIONS_JSON" ] || BUNDLED_VERSIONS_JSON="$REPO_ROOT/versions.json"
+BUNDLED_WINE_VER="unknown"
+BUNDLED_ELECTRON_VER="unknown"
+if [ -f "$BUNDLED_VERSIONS_JSON" ] && command -v python3 >/dev/null 2>&1; then
+    BUNDLED_WINE_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["runtime_wine"]["version"])' "$BUNDLED_VERSIONS_JSON" 2>/dev/null || echo unknown)"
+    BUNDLED_ELECTRON_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["frontend"]["electron_version"])' "$BUNDLED_VERSIONS_JSON" 2>/dev/null || echo unknown)"
+fi
+
+if flatpak info --user "$APP_ID" >/dev/null 2>&1; then
+    die "$APP_ID is already installed in --user; uninstall it first so --smoke-test does not clobber your installation"
+fi
+
 say "installing prototype Flatpak into --user remote for empirical bwrap smoke probes"
-flatpak remote-add --user --if-not-exists --no-gpg-verify aio-spike-local "file://$WORK_DIR/repo"
-flatpak install --user -y --reinstall aio-spike-local "$APP_ID"
+# Delete any stale aio-spike-local remote from a prior interrupted run before adding the new repo URL.
+flatpak remote-delete --user --force aio-spike-local >/dev/null 2>&1 || true
+flatpak remote-add --user --no-gpg-verify aio-spike-local "file://$WORK_DIR/repo"
+SMOKE_REMOTE_ADDED=1
+flatpak install --user -y aio-spike-local "$APP_ID"
+SMOKE_APP_INSTALLED=1
 
 SMOKE_LOG_DIR="$WORK_DIR/smoke-logs"
 mkdir -p "$SMOKE_LOG_DIR"
@@ -183,12 +213,15 @@ if run_probe "inventory" timeout 60s flatpak run --command=sh "$APP_ID" -c '
     ldconfig -p 2>/dev/null | grep -E "libpulse\.so\.0|libpipewire-0\.3\.so\.0" || true
     APP="/app/lib/apple-music-wine-engine-aio"
     "$APP/apple-music-wine-engine-aio" --bundle-info
+    command -v ldd >/dev/null 2>&1 || { echo "MISSING_CMD_ldd"; exit 1; }
     for bin in \
         "$APP/resources/wine/bin/wine" \
         "$APP/resources/wine/bin/wineserver" \
         "$APP/resources/engine/lib/libampulse.so"; do
         echo "ldd $(basename "$bin"):"
-        if ldd "$bin" | grep "not found"; then
+        ldd_out="$(ldd "$bin" 2>&1)"
+        printf "%s\n" "$ldd_out"
+        if printf "%s\n" "$ldd_out" | grep -q "not found"; then
             echo "MISSING_LIB_IN_$(basename "$bin")"
             exit 1
         fi
@@ -369,21 +402,27 @@ if command -v xvfb-run >/dev/null 2>&1; then
     fi
 fi
 
-# Uninstall ephemeral test app + remote so host --user state stays clean
-flatpak uninstall --user -y "$APP_ID" >/dev/null 2>&1 || true
-flatpak remote-delete --user --force aio-spike-local >/dev/null 2>&1 || true
+# Uninstall ephemeral test app + remote now (EXIT trap also cleans up on failure/interrupt).
+if [ "$SMOKE_APP_INSTALLED" -eq 1 ]; then
+    flatpak uninstall --user -y "$APP_ID" >/dev/null 2>&1 || true
+    SMOKE_APP_INSTALLED=0
+fi
+if [ "$SMOKE_REMOTE_ADDED" -eq 1 ]; then
+    flatpak remote-delete --user --force aio-spike-local >/dev/null 2>&1 || true
+    SMOKE_REMOTE_ADDED=0
+fi
 
 SUMMARY="$(cat <<EOF
 ## Flatpak Spike Empirical Probe Results (\`$APP_ID\`)
 
 | Probe | Result | Notes |
 |---|---|---|
-| 1. Runtime inventory & ELF \`ldd\` (\`org.freedesktop.Platform//25.08\`) | **$P1_STATUS** | \`$(grep '^cmd_pw-metadata=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'pw-metadata=?')\`, \`$(grep '^cmd_pactl=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'pactl=?')\`, \`$(grep '^cmd_zypak-wrapper=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'zypak=?')\` |
-| 2. Bundled WoW64 Wine \`11.23\` \`wineboot\` + \`wineserver\` + \`flock\` + \`libampulse.so\` \`LD_PRELOAD\` | **$P2_STATUS** | Pure-WoW64 inside \`bwrap\` |
+| 1. Runtime inventory & ELF \`ldd\` (\`org.freedesktop.Platform//$FLATPAK_RUNTIME_VER\`) | **$P1_STATUS** | \`$(grep '^cmd_pw-metadata=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'pw-metadata=?')\`, \`$(grep '^cmd_pactl=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'pactl=?')\`, \`$(grep '^cmd_zypak-wrapper=' "$SMOKE_LOG_DIR/inventory.log" 2>/dev/null || echo 'zypak=?')\` |
+| 2. Bundled WoW64 Wine \`$BUNDLED_WINE_VER\` \`wineboot\` + \`wineserver\` + \`flock\` + \`libampulse.so\` \`LD_PRELOAD\` | **$P2_STATUS** | Pure-WoW64 inside \`bwrap\` |
 | 3A. PipeWire dynamic \`audio-probe\` (with \`xdg-run/pipewire-0\`) | **$P3A_STATUS** | Real userspace PipeWire (6 allowed rates) |
 | 3B. PipeWire \`audio-probe\` (PulseAudio socket only, no \`pipewire-0\`) | **$P3B_STATUS** | Measures fallback when \`pipewire-0\` is not granted |
-| 4A. CastLabs Electron v45 \`setup-ui\` via \`zypak-wrapper\` (Xvfb) | **$P4A_STATUS** | Sandboxed Electron inside \`bwrap\` without \`--no-sandbox\` |
-| 4B. CastLabs Electron v45 \`setup-ui\` via \`--no-sandbox\` fallback (Xvfb) | **$P4B_STATUS** | Unsandboxed fallback inside \`bwrap\` |
+| 4A. CastLabs Electron \`$BUNDLED_ELECTRON_VER\` \`setup-ui\` via \`zypak-wrapper\` (Xvfb) | **$P4A_STATUS** | Sandboxed Electron inside \`bwrap\` without \`--no-sandbox\` |
+| 4B. CastLabs Electron \`$BUNDLED_ELECTRON_VER\` \`setup-ui\` via \`--no-sandbox\` fallback (Xvfb) | **$P4B_STATUS** | Unsandboxed fallback inside \`bwrap\` |
 EOF
 )"
 
@@ -397,6 +436,9 @@ fi
 # because measuring zypak vs --no-sandbox is the primary goal of the spike).
 [ "$P1_STATUS" = "PASS" ] || die "Probe 1 (runtime inventory / ldd) failed"
 [ "$P2_STATUS" = "PASS" ] || die "Probe 2 (Wine wineboot / libampulse LD_PRELOAD) failed"
+if [ "$P4A_STATUS" = "SKIP" ] && [ "$P4B_STATUS" = "SKIP" ]; then
+    die "Electron smoke probes skipped (xvfb-run not found on PATH)"
+fi
 if [[ "$P4A_STATUS" != PASS* ]] && [[ "$P4B_STATUS" != PASS* ]]; then
     die "Both Electron probes (zypak and --no-sandbox) failed"
 fi

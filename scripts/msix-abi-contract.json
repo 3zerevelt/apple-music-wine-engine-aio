@@ -35,6 +35,7 @@
     "AMPLibraryAgent.exe",
     "ASL.dll",
     "AuthKitWin.dll",
+    "CoreAudioToolbox.dll",
     "CoreFoundation.dll",
     "JavaScriptCoreV8.dll",
     "v8.dll"
@@ -171,7 +172,7 @@
       "short_name": "IPlayerStatics",
       "sources": ["player.c:5"],
       "slots": [
-        { "slot": 6, "patterns": ["Instance"], "param_count": 0, "source": "player.c:39" }
+        { "slot": 6, "patterns": ["get_Current"], "param_count": 0, "source": "player.c:39" }
       ]
     },
     {
@@ -189,7 +190,7 @@
         { "slot": 17, "patterns": ["Next", "SkipNext"], "param_count": 0, "source": "api.c:405" },
         { "slot": 19, "patterns": ["Shuffle"], "param_count": 1, "source": "player.c:30" },
         { "slot": 20, "patterns": ["Repeat"], "param_count": 1, "source": "player.c:31" },
-        { "slot": 22, "patterns": ["Seek"], "param_count": 2, "source": "api.c:1053" },
+        { "slot": 22, "patterns": ["SetPositionAsync"], "param_count": 2, "source": "api.c:1053" },
         { "slot": 27, "patterns": ["SetVolume"], "param_count": 1, "source": "player.c:139,api.c:1061" },
         { "slot": 50, "patterns": ["GetLyricsAsync"], "param_count": 2, "source": "lyrics.c:50" }
       ]
@@ -219,7 +220,7 @@
         { "slot": 7, "patterns": ["Artist"], "param_count": 0, "source": "player.c:187" },
         { "slot": 8, "patterns": ["Album"], "param_count": 0, "source": "player.c:187" },
         { "slot": 18, "patterns": ["ReleaseDate"], "param_count": 0, "source": "player.c:188" },
-        { "slot": 19, "patterns": ["Title"], "param_count": 0, "source": "player.c:187" },
+        { "slot": 19, "patterns": ["get_Name"], "param_count": 0, "source": "player.c:187" },
         { "slot": 21, "patterns": ["Genre"], "param_count": 0, "source": "player.c:188" },
         { "slot": 24, "patterns": ["Placeholder"], "param_count": 0, "source": "player.c:196" },
         { "slot": 30, "patterns": ["Position", "CurrentTime", "Elapsed"], "param_count": 0, "source": "player.c:196" },
@@ -532,6 +533,7 @@
       "short_names": ["PSAudioQuality"],
       "source": "player.c:10-11",
       "expected_values": {
+        "0": ["Unknown"],
         "1": ["HighQuality", "AAC", "Standard"],
         "2": ["Lossless"],
         "3": ["HighRes", "HiRes"]
@@ -543,8 +545,12 @@
       "short_names": ["AudioFormat", "PlaybackAudioFormat"],
       "source": "player.c:12-13",
       "expected_values": {
+        "0": ["Other"],
         "1": ["Lossless"],
-        "2": ["HighRes", "HiRes"]
+        "2": ["HighRes", "HiRes"],
+        "3": ["Atmos", "DolbyAtmos"],
+        "4": ["Spatial"],
+        "5": ["Surround"]
       }
     },
     {
@@ -555,7 +561,8 @@
       "expected_values": {
         "0": ["Off", "None"],
         "1": ["Songs", "Tracks", "On"],
-        "2": ["Albums"]
+        "2": ["Albums"],
+        "3": ["ForceOff"]
       }
     },
     {
@@ -575,6 +582,7 @@
       "short_names": ["PSDolbyAtmosSetting", "DolbyAtmosSetting"],
       "source": "player.c:92-93",
       "expected_values": {
+        "0": ["Unknown"],
         "1": ["Auto"],
         "2": ["Always", "On"],
         "3": ["Off"]
@@ -589,6 +597,7 @@
         "1": ["History"],
         "2": ["Current", "NowPlaying"],
         "3": ["Next", "Added", "UpNext"],
+        "4": ["NextMain", "Next"],
         "5": ["AutoPlay", "Autoplay", "Infinity"]
       }
     },
@@ -598,14 +607,18 @@
       "short_names": ["LyricsState"],
       "source": "lyrics.h:7",
       "expected_values": {
+        "0": ["Unknown"],
+        "1": ["NoLyrics", "None"],
         "2": ["Static"],
-        "3": ["TTML", "Timed", "Synced"]
+        "3": ["TTML", "Timed", "Synced"],
+        "4": ["Error"],
+        "5": ["Placeholder"]
       }
     }
   ],
   "pe_invariants": [
     {
-      "file": "AMPLibraryAgent.exe",
+      "file": "AMPLibraryAgent.Proxies.dll",
       "kind": "import",
       "dll": "RPCRT4.dll",
       "symbol": "NdrStubCall3",

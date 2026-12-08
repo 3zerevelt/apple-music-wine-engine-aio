@@ -7,6 +7,7 @@
 #   - dist/setup/    (output of scripts/build-setup.sh)
 #   - packaging/     (AppImage launcher wrapper, setup wizard UI, bundled agent scripts, electron-builder config)
 set -euo pipefail
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -52,22 +53,22 @@ say() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
-            [ $# -ge 2 ] || die "--version requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--version requires a non-empty argument"
             APP_VERSION="$2"
             shift 2
             ;;
         --engine-dir)
-            [ $# -ge 2 ] || die "--engine-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--engine-dir requires a non-empty argument"
             ENGINE_DIR="$2"
             shift 2
             ;;
         --wine-dir)
-            [ $# -ge 2 ] || die "--wine-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--wine-dir requires a non-empty argument"
             WINE_DIR="$2"
             shift 2
             ;;
         --out-dir)
-            [ $# -ge 2 ] || die "--out-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--out-dir requires a non-empty argument"
             OUT_DIR="$2"
             shift 2
             ;;
@@ -94,19 +95,41 @@ while [ $# -gt 0 ]; do
 done
 
 abs_path() {
-    case "$1" in
-        /*) printf '%s\n' "$1" ;;
-        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    [ -n "${1:-}" ] || die "path argument must not be empty"
+    realpath -m -- "$1"
+}
+
+assert_safe_clean_dir() {
+    local label="$1"
+    local dir="$2"
+    shift 2
+    [ -n "$dir" ] || die "refusing to remove empty $label path"
+    case "$dir" in
+        / | "${HOME:-}" | "$PWD" | "$REPO_ROOT")
+            die "refusing to clean $label at protected path: $dir"
+            ;;
     esac
+    local protected
+    for protected in "$PWD" "$REPO_ROOT" "$@"; do
+        [ -n "$protected" ] || continue
+        case "$protected" in
+            "$dir" | "$dir"/*)
+                die "refusing to clean $label ($dir): equals or contains protected path $protected"
+                ;;
+        esac
+    done
 }
 
 ENGINE_DIR="$(abs_path "$ENGINE_DIR")"
 WINE_DIR="$(abs_path "$WINE_DIR")"
+SETUP_DIR="$(abs_path "$SETUP_DIR")"
 OUT_DIR="$(abs_path "$OUT_DIR")"
+
+assert_safe_clean_dir "--out-dir" "$OUT_DIR" "$ENGINE_DIR" "$WINE_DIR" "$SETUP_DIR" "$SIDRA_DIR"
 
 unset AM_PREFIX WINEPREFIX WINEARCH
 
-for tool in node npm python3 sha256sum; do
+for tool in node npm python3 sha256sum git; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 
@@ -114,28 +137,80 @@ done
 [ -f "$WINE_DIR/manifest.json" ] || die "missing Wine runtime: $WINE_DIR/manifest.json (run scripts/build-wine.sh first)"
 [ -x "$SETUP_DIR/bin/aio-setup" ] || die "missing compiled setup helper: $SETUP_DIR/bin/aio-setup (run scripts/build-setup.sh first)"
 
-python3 - "$ENGINE_DIR/manifest.json" "$ALLOW_INCOMPLETE_ENGINE" <<'PYEOF'
+WINE_ENGINE_HEAD="$(git -C "$REPO_ROOT/upstream/wine-engine" rev-parse HEAD)"
+python3 - "$REPO_ROOT/versions.json" "$ENGINE_DIR/manifest.json" "$WINE_DIR/manifest.json" "$WINE_ENGINE_HEAD" "$ALLOW_INCOMPLETE_ENGINE" <<'PYEOF'
 import json, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-allow_incomplete = sys.argv[2] == "1"
-if not m.get("complete") and not allow_incomplete:
+
+versions_path, eng_path, wine_path, engine_head, allow_incomplete_s = sys.argv[1:6]
+v = json.load(open(versions_path, encoding="utf-8"))
+eng = json.load(open(eng_path, encoding="utf-8"))
+wine = json.load(open(wine_path, encoding="utf-8"))
+allow_incomplete = allow_incomplete_s == "1"
+
+if not eng.get("complete") and not allow_incomplete:
     raise SystemExit("error: dist/engine/manifest.json has complete=false (pass --allow-incomplete-engine for dev builds)")
+
+want_commit = v["submodules"]["wine_engine"]["commit"]
+got_commit = eng.get("wine_engine_commit")
+if got_commit != want_commit or got_commit != engine_head:
+    raise SystemExit(
+        f"error: stale engine bundle: manifest wine_engine_commit={got_commit!r} "
+        f"(versions.json={want_commit!r}, submodule HEAD={engine_head!r}); rebuild via scripts/build-engine.sh"
+    )
+
+want_wine_ver = v["runtime_wine"]["version"]
+got_wine_ver = wine.get("version")
+want_wine_sha = v["runtime_wine"]["sha256"]
+got_wine_sha = (wine.get("upstream_archive") or {}).get("sha256")
+if got_wine_ver != want_wine_ver or got_wine_sha != want_wine_sha:
+    raise SystemExit(
+        f"error: stale Wine runtime: manifest version={got_wine_ver!r} sha256={got_wine_sha!r} "
+        f"(versions.json version={want_wine_ver!r} sha256={want_wine_sha!r}); rebuild via scripts/build-wine.sh"
+    )
 PYEOF
 
-# Verify bundled checksums before packing.
-(cd "$ENGINE_DIR" && sha256sum -c SHA256SUMS >/dev/null)
-(cd "$WINE_DIR" && sha256sum -c SHA256SUMS >/dev/null)
-if [ -f "$SETUP_DIR/SHA256SUMS" ]; then
-    (cd "$SETUP_DIR" && sha256sum -c SHA256SUMS >/dev/null)
-fi
+# Verify bundled checksums AND reject unlisted regular files before packing.
+verify_bundle_checksums() {
+    local dir="$1"
+    [ -f "$dir/SHA256SUMS" ] || die "missing SHA256SUMS in $dir"
+    (cd "$dir" && sha256sum -c SHA256SUMS >/dev/null)
+    python3 - "$dir" <<'PYEOF'
+import os, re, sys
 
-# Stage dist/engine and dist/wine at default paths if caller passed custom directories,
-# because packaging/electron-builder.cjs references ../../dist/{engine,wine}.
-if [ "$ENGINE_DIR" != "$REPO_ROOT/dist/engine" ]; then
-    die "--engine-dir must be $REPO_ROOT/dist/engine (referenced by packaging/electron-builder.cjs)"
-fi
-if [ "$WINE_DIR" != "$REPO_ROOT/dist/wine" ]; then
-    die "--wine-dir must be $REPO_ROOT/dist/wine (referenced by packaging/electron-builder.cjs)"
+root = sys.argv[1]
+listed = set()
+with open(os.path.join(root, "SHA256SUMS"), encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^[0-9a-fA-F]{64}\s+\*?(\./)?(.+)$", line)
+        if not m:
+            raise SystemExit(f"error: malformed SHA256SUMS line in {root}: {raw!r}")
+        listed.add(m.group(2))
+
+actual = set()
+for cur, dirs, files in os.walk(root):
+    dirs.sort()
+    for fn in files:
+        p = os.path.join(cur, fn)
+        if os.path.islink(p):
+            continue
+        rel = os.path.relpath(p, root).replace(os.sep, "/")
+        if rel == "SHA256SUMS":
+            continue
+        actual.add(rel)
+
+unlisted = sorted(actual - listed)
+if unlisted:
+    raise SystemExit(f"error: unlisted file(s) in {root} not covered by SHA256SUMS: {unlisted[:5]}")
+PYEOF
+}
+
+verify_bundle_checksums "$ENGINE_DIR"
+verify_bundle_checksums "$WINE_DIR"
+if [ -f "$SETUP_DIR/SHA256SUMS" ]; then
+    verify_bundle_checksums "$SETUP_DIR"
 fi
 
 if [ "$SKIP_NPM_CI" -eq 0 ]; then
@@ -144,8 +219,10 @@ if [ "$SKIP_NPM_CI" -eq 0 ]; then
 fi
 
 say "building Sidra TypeScript frontend"
-# Unset GITHUB_REF_TYPE so Sidra's prebuild script does not require upstream's Last.fm secrets on our tag builds.
-(cd "$SIDRA_DIR" && env -u GITHUB_REF_TYPE npm run build)
+# Remove any leftover Last.fm credential file and scrub credential/tag env vars so local builds
+# never leak developer Last.fm keys into resources/app.asar.unpacked/assets/lastfm-credentials.json.
+rm -f "$SIDRA_DIR/assets/lastfm-credentials.json"
+(cd "$SIDRA_DIR" && env -u GITHUB_REF_TYPE -u SIDRA_LASTFM_API_KEY -u SIDRA_LASTFM_API_SECRET npm run build)
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
@@ -153,7 +230,10 @@ mkdir -p "$OUT_DIR"
 say "packing AppImage (version $APP_VERSION)"
 (
     cd "$SIDRA_DIR"
-    npx electron-builder \
+    AM_BUILD_ENGINE_DIR="$ENGINE_DIR" \
+        AM_BUILD_WINE_DIR="$WINE_DIR" \
+        AM_BUILD_SETUP_DIR="$SETUP_DIR/bin" \
+        npx electron-builder \
         --config "$CONFIG_FILE" \
         --linux AppImage \
         --x64 \

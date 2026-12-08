@@ -9,6 +9,8 @@
 # W2-B (future swap): source="winehq-source" - plugs into the exact same output layout,
 #   audit, manifest.json, and tarball contract so release.yml and packaging/ stay unchanged.
 set -euo pipefail
+export LC_ALL=C
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -54,12 +56,12 @@ say() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --out-dir)
-            [ $# -ge 2 ] || die "--out-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--out-dir requires a non-empty argument"
             OUT_DIR="$2"
             shift 2
             ;;
         --tarball)
-            [ $# -ge 2 ] || die "--tarball requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--tarball requires a non-empty argument"
             TARBALL="$2"
             MAKE_TARBALL=1
             shift 2
@@ -69,22 +71,22 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --cache-dir)
-            [ $# -ge 2 ] || die "--cache-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--cache-dir requires a non-empty argument"
             CACHE_DIR="$2"
             shift 2
             ;;
         --stage-dir)
-            [ $# -ge 2 ] || die "--stage-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--stage-dir requires a non-empty argument"
             STAGE_DIR="$2"
             shift 2
             ;;
         --source-tarball)
-            [ $# -ge 2 ] || die "--source-tarball requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--source-tarball requires a non-empty argument"
             SOURCE_TARBALL="$2"
             shift 2
             ;;
         --max-glibc)
-            [ $# -ge 2 ] || die "--max-glibc requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--max-glibc requires a non-empty argument"
             MAX_GLIBC="$2"
             shift 2
             ;;
@@ -103,10 +105,29 @@ while [ $# -gt 0 ]; do
 done
 
 abs_path() {
-    case "$1" in
-        /*) printf '%s\n' "$1" ;;
-        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    [ -n "${1:-}" ] || die "path argument must not be empty"
+    realpath -m -- "$1"
+}
+
+assert_safe_clean_dir() {
+    local label="$1"
+    local dir="$2"
+    shift 2
+    [ -n "$dir" ] || die "refusing to remove empty $label path"
+    case "$dir" in
+        / | "${HOME:-}" | "$PWD" | "$REPO_ROOT")
+            die "refusing to clean $label at protected path: $dir"
+            ;;
     esac
+    local protected
+    for protected in "$PWD" "$REPO_ROOT" "$@"; do
+        [ -n "$protected" ] || continue
+        case "$protected" in
+            "$dir" | "$dir"/*)
+                die "refusing to clean $label ($dir): equals or contains protected path $protected"
+                ;;
+        esac
+    done
 }
 
 OUT_DIR="$(abs_path "$OUT_DIR")"
@@ -115,6 +136,9 @@ CACHE_DIR="$(abs_path "$CACHE_DIR")"
 STAGE_DIR="$(abs_path "$STAGE_DIR")"
 [ -z "$SOURCE_TARBALL" ] || SOURCE_TARBALL="$(abs_path "$SOURCE_TARBALL")"
 
+assert_safe_clean_dir "--stage-dir" "$STAGE_DIR" "$CACHE_DIR" "${SOURCE_TARBALL:-}"
+assert_safe_clean_dir "--out-dir" "$OUT_DIR" "$CACHE_DIR" "${SOURCE_TARBALL:-}" "$STAGE_DIR"
+
 unset AM_PREFIX WINEPREFIX WINEARCH
 
 for tool in python3 tar sha256sum readelf find; do
@@ -122,16 +146,32 @@ for tool in python3 tar sha256sum readelf find; do
 done
 [ -f "$VERSIONS_FILE" ] || die "versions.json not found: $VERSIONS_FILE"
 
-# Read runtime_wine pins safely from versions.json.
-IFS=$'\t' read -r WINE_SOURCE WINE_VERSION WINE_ASSET WINE_URL WINE_SHA256 PIN_GLIBC_MAX WINE_LICENSE <<<"$(
+# Read runtime_wine pins safely from versions.json (preserve Python exit status, no whitespace collapse).
+PIN_LINES="$(
     python3 - "$VERSIONS_FILE" <<'PYEOF'
 import json, sys
 rw = json.load(open(sys.argv[1], encoding="utf-8"))["runtime_wine"]
-print("\t".join(str(rw[k]) for k in ("source", "version", "asset", "url", "sha256", "glibc_max", "license")))
+for k in ("source", "version", "asset", "url", "sha256", "glibc_max", "license"):
+    v = rw.get(k)
+    if not isinstance(v, str) or not v or "\n" in v or "\r" in v:
+        raise SystemExit(f"error: invalid versions.json runtime_wine.{k}: {v!r}")
+    print(v)
 PYEOF
 )"
+mapfile -t _RW_FIELDS <<<"$PIN_LINES"
+[ "${#_RW_FIELDS[@]}" -eq 7 ] || die "unexpected runtime_wine pin field count: ${#_RW_FIELDS[@]}"
+WINE_SOURCE="${_RW_FIELDS[0]}"
+WINE_VERSION="${_RW_FIELDS[1]}"
+WINE_ASSET="${_RW_FIELDS[2]}"
+WINE_URL="${_RW_FIELDS[3]}"
+WINE_SHA256="${_RW_FIELDS[4]}"
+PIN_GLIBC_MAX="${_RW_FIELDS[5]}"
+WINE_LICENSE="${_RW_FIELDS[6]}"
 
 [ -n "$MAX_GLIBC" ] || MAX_GLIBC="$PIN_GLIBC_MAX"
+if [ -n "$MAX_GLIBC" ] && [[ ! "$MAX_GLIBC" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    die "invalid --max-glibc version: $MAX_GLIBC (expected numeric X.Y, e.g. 2.36)"
+fi
 
 case "$WINE_SOURCE" in
     kron4ek-wow64) ;;
@@ -277,6 +317,7 @@ def ver_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in v.split("."))
 
 elf_files = []
+elf_non64 = []
 for root, dirs, files in os.walk(stage_dir):
     dirs.sort()
     for name in sorted(files):
@@ -285,15 +326,24 @@ for root, dirs, files in os.walk(stage_dir):
             continue
         try:
             with open(p, "rb") as f:
-                if f.read(4) == b"\x7fELF":
+                hdr5 = f.read(5)
+                if len(hdr5) >= 5 and hdr5[:4] == b"\x7fELF":
                     elf_files.append(p)
+                    if hdr5[4] != 2:  # ELFCLASS64 == 2; ELFCLASS32 == 1
+                        rel = os.path.relpath(p, stage_dir).replace(os.sep, "/")
+                        elf_non64.append(f"{rel} (EI_CLASS={hdr5[4]})")
         except OSError:
             continue
 
 if not elf_files:
     raise SystemExit("error: no ELF binaries found in Wine runtime")
 
-elf32 = []
+if elf_non64:
+    raise SystemExit(
+        f"error: non-64-bit Linux ELF files found (expected pure 64-bit WoW64): {elf_non64[:5]}"
+    )
+
+c_env = {**os.environ, "LC_ALL": "C"}
 max_found = None
 max_found_file = None
 needed_libs = set()
@@ -301,25 +351,18 @@ own_sonames = {os.path.basename(p) for p in elf_files}
 
 for p in elf_files:
     rel = os.path.relpath(p, stage_dir).replace(os.sep, "/")
-    hdr = subprocess.check_output(["readelf", "-h", p], text=True, stderr=subprocess.DEVNULL)
-    if "Class:                             ELF32" in hdr:
-        elf32.append(rel)
-
-    dyn = subprocess.check_output(["readelf", "-d", p], text=True, stderr=subprocess.DEVNULL)
+    dyn = subprocess.check_output(["readelf", "-d", p], text=True, stderr=subprocess.DEVNULL, env=c_env)
     for m in re.finditer(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn):
         lib = m.group(1)
         if lib not in own_sonames:
             needed_libs.add(lib)
 
-    vinfo = subprocess.check_output(["readelf", "--version-info", p], text=True, stderr=subprocess.DEVNULL)
+    vinfo = subprocess.check_output(["readelf", "--version-info", p], text=True, stderr=subprocess.DEVNULL, env=c_env)
     for m in re.finditer(r"GLIBC_(\d+(?:\.\d+)+)", vinfo):
         ver = m.group(1)
         if max_found is None or ver_tuple(ver) > ver_tuple(max_found):
             max_found = ver
             max_found_file = rel
-
-if elf32:
-    raise SystemExit(f"error: 32-bit Linux ELF files found (expected pure 64-bit WoW64): {elf32[:5]}")
 
 if max_glibc and max_found and ver_tuple(max_found) > ver_tuple(max_glibc):
     raise SystemExit(
@@ -377,6 +420,7 @@ audit = json.loads(audit_json)
 file_count = 0
 total_bytes = 0
 key_files = {}
+all_sums = {}
 
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
@@ -397,8 +441,10 @@ for root, dirs, files in os.walk(out_dir):
         sz = os.path.getsize(p)
         total_bytes += sz
         rel = os.path.relpath(p, out_dir).replace(os.sep, "/")
+        digest = sha256_file(p)
+        all_sums[rel] = digest
         if rel in ("bin/wine", "bin/wineserver") or rel.endswith(("winepulse.so", "winepulse.drv.so")):
-            key_files[rel] = {"sha256": sha256_file(p), "size": sz}
+            key_files[rel] = {"sha256": digest, "size": sz}
 
 manifest = {
     "schema_version": 1,
@@ -427,8 +473,8 @@ with open(manifest_path, "w", encoding="utf-8") as f:
 
 sums_path = os.path.join(out_dir, "SHA256SUMS")
 with open(sums_path, "w", encoding="utf-8") as f:
-    for rel in sorted(key_files):
-        f.write(f"{key_files[rel]['sha256']}  {rel}\n")
+    for rel in sorted(all_sums):
+        f.write(f"{all_sums[rel]}  {rel}\n")
     f.write(f"{sha256_file(manifest_path)}  manifest.json\n")
 PYEOF
 
@@ -439,6 +485,7 @@ if [ "$MAKE_TARBALL" -eq 1 ]; then
         --sort=name \
         --mtime="@0" \
         --owner=0 --group=0 --numeric-owner \
+        --mode='u+rw,go=rX,a-s' \
         -C "$OUT_DIR" \
         -cf - . | gzip -n >"$TARBALL"
     printf 'tarball: %s (%s)\n' "$TARBALL" "$(sha256sum "$TARBALL" | awk '{print $1}')" >&2

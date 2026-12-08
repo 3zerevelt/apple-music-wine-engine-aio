@@ -60,6 +60,13 @@ for tool in node curl python3 flock; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 
+# Isolate offline mock test from caller Wine/engine environment variables.
+unset WINE WINESERVER WINEPREFIX WINEARCH \
+    AM_WINE_DIR AM_ENGINE_DIR AM_SETUP_BIN AM_BUNDLE_DIR \
+    AM_KEEP_WINESERVER AM_AUDIO_RATE AM_MIX_RATE_SWITCH \
+    AM_LOCK_HELD AM_PORT AM_PREFIX AM_CACHE_DIR AM_CONFIG_DIR \
+    AM_LOG_DIR AM_NO_RECOVERY_UI
+
 [ -f "$MOCK_JS" ] || die "missing mock daemon: $MOCK_JS"
 [ -x "$AMCTL" ] || die "missing amctl: $AMCTL"
 
@@ -270,7 +277,8 @@ exit 1
 WINEOF
     cat >"$BUNDLE/wine/bin/wineserver" <<'WSEOF'
 #!/bin/sh
-exit 0
+# Match real `wineserver -k` when no wineserver is running so am_clean_session does not sleep 4 s per call.
+exit 1
 WSEOF
     chmod +x "$BUNDLE/wine/bin/wine" "$BUNDLE/wine/bin/wineserver"
 

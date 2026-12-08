@@ -31,12 +31,12 @@ die() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --appimage)
-            [ $# -ge 2 ] || die "--appimage requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--appimage requires a non-empty argument"
             APPIMAGE="$2"
             shift 2
             ;;
         --runtime)
-            [ $# -ge 2 ] || die "--runtime requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--runtime requires a non-empty argument"
             RUNTIME="$2"
             shift 2
             ;;
@@ -83,10 +83,16 @@ image_for() {
     esac
 }
 
+RUNTIME_ARGS=(run --rm)
+if [ "$(basename "$RUNTIME")" = "podman" ]; then
+    # Allow read-only bind mounts on SELinux-enforcing hosts without relabeling $REPO_ROOT.
+    RUNTIME_ARGS+=(--security-opt label=disable)
+fi
+
 for d in "${DISTROS[@]}"; do
     img="$(image_for "$d")"
     printf '==> Running %s container verification (%s)\n' "$d" "$img" >&2
-    "$RUNTIME" run --rm \
+    "$RUNTIME" "${RUNTIME_ARGS[@]}" \
         -v "$APPIMAGE:/work/appimage.AppImage:ro" \
         -v "$REPO_ROOT:/work/repo:ro" \
         "$img" \

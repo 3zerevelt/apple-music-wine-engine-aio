@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
-import html
 import json
 import os
 import pathlib
@@ -175,6 +174,66 @@ def check_submodule(name: str, cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def parse_fe3_sync_updates(sync_resp: ET.Element) -> list[dict[str, Any]]:
+    """Extract AppleInc.AppleMusicWin builds from a FE3 SyncUpdates SOAP response."""
+    updates: dict[str, dict[str, Any]] = {}
+    for ui in sync_resp.findall(f".//{{{WU_NS}}}NewUpdates/{{{WU_NS}}}UpdateInfo"):
+        num_id = ui.findtext(f"{{{WU_NS}}}ID") or ""
+        raw_xml = ui.findtext(f"{{{WU_NS}}}Xml") or ""
+        try:
+            # ElementTree already decoded the outer SOAP XML entities once.
+            frag = ET.fromstring(f"<Root>{raw_xml}</Root>")
+        except ET.ParseError as exc:
+            raise RuntimeError(f"FE3 SyncUpdates NewUpdates UpdateInfo ID={num_id!r} invalid XML: {exc}") from exc
+        ident = frag.find(".//UpdateIdentity")
+        meta = frag.find(".//AppxPackageMetadata/AppxMetadata")
+        if ident is not None:
+            updates[num_id] = {
+                "update_id": ident.attrib.get("UpdateID"),
+                "revision": int(ident.attrib.get("RevisionNumber", "1")),
+                "moniker": meta.attrib.get("PackageMoniker") if meta is not None else "",
+                "files": [],
+            }
+
+    for ui in sync_resp.findall(f".//{{{WU_NS}}}ExtendedUpdateInfo/{{{WU_NS}}}Updates/{{{WU_NS}}}Update"):
+        num_id = ui.findtext(f"{{{WU_NS}}}ID") or ""
+        if num_id not in updates:
+            continue
+        raw_xml = ui.findtext(f"{{{WU_NS}}}Xml") or ""
+        try:
+            frag = ET.fromstring(f"<Root>{raw_xml}</Root>")
+        except ET.ParseError as exc:
+            raise RuntimeError(
+                f"FE3 SyncUpdates ExtendedUpdateInfo Update ID={num_id!r} invalid XML: {exc}"
+            ) from exc
+        for fn in frag.findall(".//Files/File"):
+            updates[num_id]["files"].append(dict(fn.attrib))
+
+    apple_builds: list[dict[str, Any]] = []
+    for info in updates.values():
+        mon = info["moniker"] or ""
+        if not mon.startswith("AppleInc.AppleMusicWin_"):
+            continue
+        m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_", mon)
+        if not m:
+            continue
+        bundle = next(
+            (f for f in info["files"] if f.get("FileName", "").lower().endswith(".msixbundle")),
+            None,
+        )
+        apple_builds.append(
+            {
+                "version": m.group(1),
+                "moniker": mon,
+                "update_id": info["update_id"],
+                "revision": info["revision"],
+                "bundle_size": int(bundle["Size"]) if bundle and bundle.get("Size") else None,
+                "bundle_sha1_b64": bundle.get("Digest") if bundle else None,
+            }
+        )
+    return apple_builds
+
+
 def check_apple_music(cfg: dict[str, Any]) -> dict[str, Any]:
     prod_id = cfg["store_product_id"]
     pinned_ver = cfg["version"]
@@ -265,56 +324,7 @@ def check_apple_music(cfg: dict[str, Any]) -> dict[str, Any]:
         ctx,
     )
 
-    updates: dict[str, dict[str, Any]] = {}
-    for ui in sync_resp.findall(f".//{{{WU_NS}}}NewUpdates/{{{WU_NS}}}UpdateInfo"):
-        num_id = ui.findtext(f"{{{WU_NS}}}ID") or ""
-        try:
-            frag = ET.fromstring(f"<Root>{html.unescape(ui.findtext(f'{{{WU_NS}}}Xml') or '')}</Root>")
-        except ET.ParseError:
-            continue
-        ident = frag.find(".//UpdateIdentity")
-        meta = frag.find(".//AppxPackageMetadata/AppxMetadata")
-        if ident is not None:
-            updates[num_id] = {
-                "update_id": ident.attrib.get("UpdateID"),
-                "revision": int(ident.attrib.get("RevisionNumber", "1")),
-                "moniker": meta.attrib.get("PackageMoniker") if meta is not None else "",
-                "files": [],
-            }
-
-    for ui in sync_resp.findall(f".//{{{WU_NS}}}ExtendedUpdateInfo/{{{WU_NS}}}Updates/{{{WU_NS}}}Update"):
-        num_id = ui.findtext(f"{{{WU_NS}}}ID") or ""
-        if num_id not in updates:
-            continue
-        try:
-            frag = ET.fromstring(f"<Root>{html.unescape(ui.findtext(f'{{{WU_NS}}}Xml') or '')}</Root>")
-        except ET.ParseError:
-            continue
-        for fn in frag.findall(".//Files/File"):
-            updates[num_id]["files"].append(dict(fn.attrib))
-
-    apple_builds: list[dict[str, Any]] = []
-    for info in updates.values():
-        mon = info["moniker"] or ""
-        if not mon.startswith("AppleInc.AppleMusicWin_"):
-            continue
-        m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_", mon)
-        if not m:
-            continue
-        bundle = next(
-            (f for f in info["files"] if f.get("FileName", "").lower().endswith(".msixbundle")),
-            None,
-        )
-        apple_builds.append(
-            {
-                "version": m.group(1),
-                "moniker": mon,
-                "update_id": info["update_id"],
-                "revision": info["revision"],
-                "bundle_size": int(bundle["Size"]) if bundle and bundle.get("Size") else None,
-                "bundle_sha1_b64": bundle.get("Digest") if bundle else None,
-            }
-        )
+    apple_builds = parse_fe3_sync_updates(sync_resp)
 
     if not apple_builds:
         raise RuntimeError("FE3 SyncUpdates returned no AppleInc.AppleMusicWin builds")
@@ -517,6 +527,16 @@ def check_apple_root_ca(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _escape_md_cell(value: Any) -> str:
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\\", "\\\\").replace("|", r"\|")
+
+
+def _escape_md_code(value: Any) -> str:
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("|", r"\|").replace("`", "'")
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     icon = {"ok": "OK", "drift": "DRIFT", "info": "INFO", "error": "ERROR"}
     lines = [
@@ -530,21 +550,47 @@ def render_markdown(report: dict[str, Any]) -> str:
     for r in report["results"]:
         st = icon.get(r["status"], r["status"])
         lines.append(
-            f"| `{r['component']}` | **{st}** | `{r['pinned']}` | `{r['latest']}` | {r['notes']} |"
+            f"| `{_escape_md_code(r['component'])}` | **{st}** | `{_escape_md_code(r['pinned'])}` "
+            f"| `{_escape_md_code(r['latest'])}` | {_escape_md_cell(r['notes'])} |"
         )
-    if report["drift_count"] == 0 and report["error_count"] == 0:
-        lines.extend(["", "All tracked external dependencies match `versions.json`."])
+    drift_count = report["drift_count"]
+    error_count = report["error_count"]
+    info_count = report.get("info_count", sum(1 for r in report["results"] if r["status"] == "info"))
+    checked_count = len(report["results"])
+    total_components = report.get("total_components", checked_count)
+
+    if drift_count == 0 and error_count == 0:
+        if checked_count == total_components and total_components > 0 and info_count == 0:
+            lines.extend(["", "All tracked external dependencies match `versions.json`."])
+        elif checked_count == total_components and total_components > 0:
+            lines.extend(
+                [
+                    "",
+                    f"All actionable tracked pins match `versions.json` ({info_count} informational notice(s)).",
+                ]
+            )
+        else:
+            extra = f", {info_count} informational notice(s)" if info_count else ""
+            lines.extend(
+                [
+                    "",
+                    f"Checked {checked_count} of {total_components} tracked component(s): "
+                    f"no actionable drift or errors detected{extra}.",
+                ]
+            )
     else:
+        extra = f", **{info_count}** info" if info_count else ""
         lines.extend(
             [
                 "",
-                f"Summary: **{report['drift_count']}** drifted, **{report['error_count']}** error(s).",
+                f"Summary: **{drift_count}** drifted, **{error_count}** error(s){extra} "
+                f"(checked {checked_count} of {total_components}).",
             ]
         )
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check upstream dependencies against versions.json")
     parser.add_argument("--versions", type=pathlib.Path, default=VERSIONS_PATH)
     parser.add_argument("--json", dest="json_out", type=pathlib.Path)
@@ -552,7 +598,7 @@ def main() -> int:
     parser.add_argument("--only", help="Comma-separated list of components to check")
     parser.add_argument("--fail-on-drift", action="store_true")
     parser.add_argument("--fail-on-error", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     versions = json.loads(args.versions.read_text(encoding="utf-8"))
     checks = [
@@ -564,8 +610,21 @@ def main() -> int:
         ("vcrun2022", lambda: check_vcrun2022(versions["runtime_deps"]["vcrun2022"])),
         ("apple_root_ca", lambda: check_apple_root_ca(versions["runtime_deps"]["apple_root_ca"])),
     ]
+    known_names = [name for name, _ in checks]
 
-    selected = {s.strip() for s in args.only.split(",")} if args.only else None
+    selected: set[str] | None = None
+    if args.only is not None:
+        raw_parts = [s.strip() for s in args.only.split(",")]
+        if not raw_parts or any(not p for p in raw_parts):
+            parser.error(f"--only must be a comma-separated subset of: {', '.join(known_names)}")
+        unknown = sorted(set(raw_parts) - set(known_names))
+        if unknown:
+            parser.error(
+                f"unknown component(s) in --only: {', '.join(unknown)} "
+                f"(valid: {', '.join(known_names)})"
+            )
+        selected = set(raw_parts)
+
     results: list[dict[str, Any]] = []
     for name, fn in checks:
         if selected is not None and name not in selected:
@@ -586,7 +645,9 @@ def main() -> int:
 
     report = {
         "checked_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "total_components": len(checks),
         "drift_count": sum(1 for r in results if r["status"] == "drift"),
+        "info_count": sum(1 for r in results if r["status"] == "info"),
         "error_count": sum(1 for r in results if r["status"] == "error"),
         "results": results,
     }

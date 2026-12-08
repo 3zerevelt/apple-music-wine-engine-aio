@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -89,7 +90,7 @@ class BuildSnapshot:
     manifest: ManifestInfo | None = None
     types: dict[str, TypeSpec] = dataclasses.field(default_factory=dict)
     codehashes: dict[str, str] = dataclasses.field(default_factory=dict)
-    pe_info: dict[str, PeInfo] = dataclasses.field(default_factory=dict)  # basename_lower -> PeInfo
+    pe_info: dict[str, PeInfo] | None = dataclasses.field(default_factory=dict)  # basename_lower -> PeInfo; None = skipped
     package_sha256: str | None = None
 
     def by_guid(self) -> dict[str, TypeSpec]:
@@ -139,6 +140,72 @@ def extract_wrapper_iids(wrapper_src_dir: pathlib.Path) -> dict[str, tuple[str, 
     return found
 
 
+def _parse_source_refs(src: str) -> list[tuple[str, list[int]]]:
+    """Parse contract source strings like 'app.c:98,189' or 'dialogs.c:80,page.c:173'."""
+    refs: list[tuple[str, list[int]]] = []
+    cur_file: str | None = None
+    for raw_part in src.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            fname, line_spec = part.split(":", 1)
+            cur_file = fname.strip()
+            line_spec = line_spec.strip()
+        else:
+            if cur_file is None:
+                raise ValueError(f"Missing filename in source ref: {src!r}")
+            line_spec = part
+        if "-" in line_spec:
+            lo_s, hi_s = line_spec.split("-", 1)
+            lines = list(range(int(lo_s), int(hi_s) + 1))
+        else:
+            lines = [int(line_spec)]
+        refs.append((cur_file, lines))
+    return refs
+
+
+def _parse_c_enum_or_names(snippet: str) -> dict[int, str] | None:
+    """Extract {int_value: label} from a C enum { ... } or string array { ... } definition."""
+    m_arr = re.search(r"const\s+char\s*\*\s*const\s+\w+\s*\[\s*\]\s*=\s*\{([^}]+)\}", snippet, re.DOTALL)
+    if m_arr:
+        items = re.findall(r'"([^"]*)"', m_arr.group(1))
+        return {idx: val for idx, val in enumerate(items)}
+    m_enum = re.search(r"\benum\s*(?:\w+\s*)?\{([^}]+)\}", snippet, re.DOTALL)
+    if m_enum:
+        out: dict[int, str] = {}
+        cur = 0
+        for entry in m_enum.group(1).split(","):
+            entry = re.sub(r"/\*.*?\*/", "", entry, flags=re.DOTALL).strip()
+            if not entry:
+                continue
+            if "=" in entry:
+                name, val_s = entry.split("=", 1)
+                cur = int(val_s.strip(), 0)
+                out[cur] = name.strip()
+            else:
+                out[cur] = entry
+            cur += 1
+        return out
+    return None
+
+
+def _extract_c_vtable_entries(text: str, cited_lines: list[int]) -> list[str] | None:
+    """Extract entries from a C `static const void *..._vtbl[] = { ... };` overlapping cited_lines."""
+    pat = re.compile(r"static\s+const\s+void\s*\*\s*\w*vtbl\w*\s*\[\s*\]\s*=\s*\{([^}]+)\}\s*;", re.DOTALL)
+    line_set = set(cited_lines)
+    for m in pat.finditer(text):
+        start_line = text.count("\n", 0, m.start()) + 1
+        end_line = text.count("\n", 0, m.end()) + 1
+        body = m.group(1)
+        if "insp_GetIids" not in body:
+            continue
+        if not line_set or any(start_line <= ln <= end_line for ln in line_set):
+            cleaned = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
+            return [tok.strip() for tok in cleaned.split(",") if tok.strip()]
+    return None
+
+
 def verify_contract_against_sources(
     contract: dict[str, Any],
     wrapper_src_dir: pathlib.Path = DEFAULT_WRAPPER_SRC,
@@ -147,6 +214,9 @@ def verify_contract_against_sources(
 ) -> list[str]:
     """Verify scripts/msix-abi-contract.json stays in sync with upstream C sources & versions.json."""
     errors: list[str] = []
+    if not wrapper_src_dir.is_dir():
+        return [f"Wrapper source directory not found: {wrapper_src_dir}"]
+
     ignored = set(contract.get("ignored_system_iids", []))
     c_iids = extract_wrapper_iids(wrapper_src_dir)
 
@@ -173,24 +243,220 @@ def verify_contract_against_sources(
         if c_name not in c_iids:
             errors.append(f"Contract lists {c_name} ({guid}) which no longer exists in {wrapper_src_dir}")
 
+    src_cache: dict[str, tuple[str, list[str]]] = {}
+
+    def load_src(fname: str) -> tuple[str, list[str]] | None:
+        if fname not in src_cache:
+            p = wrapper_src_dir / fname
+            if not p.is_file():
+                return None
+            txt = p.read_text(encoding="utf-8")
+            src_cache[fname] = (txt, txt.splitlines())
+        return src_cache[fname]
+
+    # Verify activatable classes appear verbatim in their cited C sources and none in C are unlisted.
+    contract_classes: set[str] = set()
+    for cls in contract.get("activatable_classes", []):
+        cname = cls["name"]
+        contract_classes.add(cname)
+        src_ref = cls.get("source", "")
+        try:
+            refs = _parse_source_refs(src_ref)
+        except ValueError as exc:
+            errors.append(f"Activatable class {cname}: {exc}")
+            continue
+        found_cls = False
+        literal = f'L"{cname}"'
+        for fname, line_nos in refs:
+            loaded = load_src(fname)
+            if loaded is None:
+                errors.append(f"Activatable class {cname}: cited source {fname} not found")
+                continue
+            _, lines = loaded
+            for ln in line_nos:
+                if 1 <= ln <= len(lines) and literal in lines[ln - 1]:
+                    found_cls = True
+        if not found_cls:
+            errors.append(f"Activatable class {cname} literal {literal} not found at cited source {src_ref}")
+
+    c_files = sorted(wrapper_src_dir.glob("*.c"))
+    all_c_parts: list[str] = []
+    for p in c_files:
+        txt = p.read_text(encoding="utf-8")
+        src_cache[p.name] = (txt, txt.splitlines())
+        all_c_parts.append(txt)
+        for m in re.finditer(r'L"(AMP\.[A-Za-z0-9_.]+)"', txt):
+            found_name = m.group(1)
+            if found_name not in contract_classes:
+                line_no = txt.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"C source {p.name}:{line_no} activates {found_name} which is missing from contract activatable_classes"
+                )
+    all_c = "\n".join(all_c_parts)
+
+    # Verify interface slots and wrapper-implemented vtable lengths against cited C source lines.
+    for spec in contract.get("interfaces", []):
+        iid_id = spec["id"]
+        slots = spec.get("slots", [])
+        if spec.get("implemented_by_wrapper"):
+            exp_n = spec.get("expected_method_count")
+            if not isinstance(exp_n, int) or exp_n <= 0:
+                errors.append(f"Wrapper-implemented interface {iid_id} missing valid expected_method_count")
+                continue
+            vtbl_entries: list[str] | None = None
+            for src_ref in spec.get("sources", []):
+                try:
+                    refs = _parse_source_refs(src_ref)
+                except ValueError:
+                    continue
+                for fname, line_nos in refs:
+                    loaded = load_src(fname)
+                    if loaded is None:
+                        continue
+                    vtbl_entries = _extract_c_vtable_entries(loaded[0], line_nos)
+                    if vtbl_entries is not None:
+                        break
+                if vtbl_entries is not None:
+                    break
+            if vtbl_entries is None:
+                # Fallback: search the file cited by the first source entry without line filtering.
+                for src_ref in spec.get("sources", []):
+                    fname = src_ref.split(":", 1)[0].strip()
+                    loaded = load_src(fname)
+                    if loaded is not None:
+                        vtbl_entries = _extract_c_vtable_entries(loaded[0], [])
+                        if vtbl_entries is not None:
+                            break
+            if vtbl_entries is None:
+                errors.append(f"Wrapper-implemented interface {iid_id}: could not locate *_vtbl[] in {spec.get('sources')}")
+                continue
+            actual_methods = len(vtbl_entries) - 6
+            if actual_methods != exp_n:
+                errors.append(
+                    f"Wrapper-implemented interface {iid_id}: contract expected_method_count={exp_n}, "
+                    f"C vtable has {actual_methods} methods"
+                )
+            if len(slots) != exp_n:
+                errors.append(
+                    f"Wrapper-implemented interface {iid_id}: contract lists {len(slots)} slots, "
+                    f"expected_method_count={exp_n}"
+                )
+            for slot_spec in slots:
+                slot = slot_spec["slot"]
+                pats = slot_spec["patterns"]
+                if not (6 <= slot < len(vtbl_entries)):
+                    errors.append(f"{iid_id} slot {slot} out of range for C vtable (len {len(vtbl_entries)})")
+                elif not _name_matches(vtbl_entries[slot], pats):
+                    errors.append(
+                        f"{iid_id} slot {slot}: C vtable entry {vtbl_entries[slot]!r} does not match {pats}"
+                    )
+            continue
+
+        for slot_spec in slots:
+            slot = slot_spec["slot"]
+            src_ref = slot_spec.get("source", "")
+            if not src_ref:
+                errors.append(f"{iid_id} slot {slot} missing source reference")
+                continue
+            try:
+                refs = _parse_source_refs(src_ref)
+            except ValueError as exc:
+                errors.append(f"{iid_id} slot {slot}: {exc}")
+                continue
+            # Group cited lines by file so multi-line refs like 'dialogs.c:24,31' are evaluated together.
+            by_file: dict[str, list[int]] = {}
+            for fname, line_nos in refs:
+                by_file.setdefault(fname, []).extend(line_nos)
+            matched = False
+            slot_re = re.compile(rf"(?<![0-9A-Za-z_]){slot}(?![0-9A-Za-z_])")
+            for fname, line_nos in by_file.items():
+                loaded = load_src(fname)
+                if loaded is None:
+                    errors.append(f"{iid_id} slot {slot}: cited source {fname} not found")
+                    continue
+                _, lines = loaded
+                cited_texts: list[str] = []
+                for ln in line_nos:
+                    if not (1 <= ln <= len(lines)):
+                        errors.append(f"{iid_id} slot {slot}: line {fname}:{ln} out of range")
+                        continue
+                    cited_texts.append(lines[ln - 1])
+                joined = "\n".join(cited_texts)
+                # Handle indexed property-table loop like `VT(vm)[6 + i]` paired with `names[] = { ... }`.
+                if "[6 + i]" in joined and "names[]" in joined:
+                    m_arr = re.search(r"names\s*\[\s*\]\s*=\s*\{([^}]+)\}", joined)
+                    if m_arr:
+                        raw_items = [tok.strip() for tok in m_arr.group(1).split(",") if tok.strip()]
+                        idx = slot - 6
+                        if 0 <= idx < len(raw_items):
+                            item = raw_items[idx].strip('"')
+                            if item != "NULL" and _name_matches(item, slot_spec["patterns"]):
+                                matched = True
+                                break
+                    continue
+                if slot_re.search(joined):
+                    matched = True
+                    break
+            if not matched:
+                errors.append(
+                    f"{iid_id} slot {slot} ({slot_spec['patterns']}) not found at cited source {src_ref}"
+                )
+
+    # Verify enum expected_values against cited C enum / string-table definitions.
+    for espec in contract.get("enums", []):
+        eid = espec["id"]
+        src_ref = espec.get("source", "")
+        try:
+            refs = _parse_source_refs(src_ref)
+        except ValueError as exc:
+            errors.append(f"Enum {eid}: {exc}")
+            continue
+        snippet_lines: list[str] = []
+        for fname, line_nos in refs:
+            loaded = load_src(fname)
+            if loaded is None:
+                errors.append(f"Enum {eid}: cited source {fname} not found")
+                continue
+            _, lines = loaded
+            for ln in line_nos:
+                if not (1 <= ln <= len(lines)):
+                    errors.append(f"Enum {eid}: line {fname}:{ln} out of range")
+                else:
+                    snippet_lines.append(lines[ln - 1])
+        c_enum = _parse_c_enum_or_names("\n".join(snippet_lines))
+        if c_enum is None:
+            errors.append(f"Enum {eid}: could not parse C enum/array definition at {src_ref}")
+            continue
+        contract_vals = {int(k) for k in espec.get("expected_values", {})}
+        c_vals = set(c_enum)
+        missing_in_c = sorted(contract_vals - c_vals)
+        missing_in_contract = sorted(c_vals - contract_vals)
+        if missing_in_c:
+            errors.append(f"Enum {eid}: contract values {missing_in_c} not present in C source {src_ref} ({c_enum})")
+        if missing_in_contract:
+            errors.append(f"Enum {eid}: C source {src_ref} values {missing_in_contract} missing from contract")
+
     # Verify PE hook symbols referenced directly in wrapper/src/*.c still appear in the C sources.
-    all_c = "\n".join(p.read_text(encoding="utf-8") for p in sorted(wrapper_src_dir.glob("*.c")))
     for inv in contract.get("pe_invariants", []):
         sym = inv["symbol"]
-        if inv["file"] == "AMPLibraryAgent.exe" and sym == "NdrStubCall3":
+        if inv["file"] == "AMPLibraryAgent.Proxies.dll" and sym == "NdrStubCall3":
             continue  # Checked in setup-prefix.sh / tools/aio-setup
         if sym not in all_c:
             errors.append(f"Contract PE symbol {inv['file']}!{sym} not found in {wrapper_src_dir}/*.c")
 
-    # Verify PKG_FALLBACK_VERSION and contract baseline match versions.json.
-    if versions_path.is_file():
+    # Verify PKG_FALLBACK_VERSION and contract baseline match versions.json (missing files are errors).
+    if not versions_path.is_file():
+        errors.append(f"versions.json not found: {versions_path}")
+    else:
         versions = json.loads(versions_path.read_text(encoding="utf-8"))
         pinned = versions["runtime_deps"]["apple_music"]["version"]
         if contract.get("baseline_msix_version") != pinned:
             errors.append(
                 f"Contract baseline_msix_version={contract.get('baseline_msix_version')} != versions.json={pinned}"
             )
-        if identity_c_path.is_file():
+        if not identity_c_path.is_file():
+            errors.append(f"identity.c not found: {identity_c_path}")
+        else:
             id_txt = identity_c_path.read_text(encoding="utf-8")
             m = re.search(r'#define\s+PKG_FALLBACK_VERSION\s+L"([^"]+)"', id_txt)
             if not m:
@@ -480,10 +746,31 @@ def _select_inner_x64_msix(zf: zipfile.ZipFile) -> str:
     return candidates[0]
 
 
+def _safe_zip_target(dest: pathlib.Path, member_name: str) -> pathlib.Path:
+    """Resolve a zip member path strictly inside dest, rejecting traversal, absolute, and drive paths."""
+    if "\x00" in member_name:
+        raise ValueError(f"Unsafe zip member name (NUL byte): {member_name!r}")
+    norm = member_name.replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        raise ValueError(f"Unsafe absolute or empty zip member name: {member_name!r}")
+    parts = [p for p in norm.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe zip member traversal path: {member_name!r}")
+    if ":" in parts[0]:
+        raise ValueError(f"Unsafe drive-prefixed zip member name: {member_name!r}")
+    dest_resolved = dest.resolve()
+    target = (dest_resolved / pathlib.PurePosixPath(*parts)).resolve()
+    if not target.is_relative_to(dest_resolved) or target == dest_resolved:
+        raise ValueError(f"Zip member escapes extraction directory: {member_name!r}")
+    return target
+
+
 def _extract_msix_for_audit(msix_zip: zipfile.ZipFile, dest: pathlib.Path, want_all_codehash: bool) -> None:
     for info in msix_zip.infolist():
         if info.is_dir():
             continue
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise ValueError(f"Refusing to extract symlink zip member: {info.filename!r}")
         rel = info.filename.replace("\\", "/")
         low = rel.lower()
         base = os.path.basename(low)
@@ -494,7 +781,7 @@ def _extract_msix_for_audit(msix_zip: zipfile.ZipFile, dest: pathlib.Path, want_
         )
         if not keep:
             continue
-        target = dest / rel
+        target = _safe_zip_target(dest, info.filename)
         target.parent.mkdir(parents=True, exist_ok=True)
         with msix_zip.open(info, "r") as src, target.open("wb") as out:
             while True:
@@ -528,7 +815,11 @@ def load_build_snapshot(
         if low.endswith(".msixbundle"):
             with zipfile.ZipFile(target, "r") as outer:
                 inner_name = _select_inner_x64_msix(outer)
-                msix_path = tmp / os.path.basename(inner_name)
+                inner_info = outer.getinfo(inner_name)
+                if stat.S_ISLNK(inner_info.external_attr >> 16):
+                    raise ValueError(f"Refusing to extract symlink inner package: {inner_name!r}")
+                inner_base = os.path.basename(inner_name.replace("\\", "/"))
+                msix_path = _safe_zip_target(tmp, inner_base)
                 with outer.open(inner_name, "r") as src, msix_path.open("wb") as out:
                     while True:
                         chunk = src.read(1 << 20)
@@ -563,7 +854,7 @@ def _load_snapshot_from_dir(
     types = _load_winmds_from_dir(root_dir)
     if skip_codehash:
         codehashes: dict[str, str] = {}
-        pe_info: dict[str, PeInfo] = {}
+        pe_info: dict[str, PeInfo] | None = None
     else:
         codehashes, pe_info = _inspect_pe_and_codehashes(root_dir, interesting_pes)
     return BuildSnapshot(
@@ -912,6 +1203,13 @@ def audit_snapshot(
                 "PINTERFACE_ELEM_MISSING",
                 f"Could not find {elem_short} in WinMD to recompute {pspec['c_name']}",
             )
+        else:
+            names = ", ".join(sorted(c.name for c in candidates))
+            add_warning(
+                "winrt_iid",
+                "PINTERFACE_ELEM_AMBIGUOUS",
+                f"Multiple WinMD interfaces named {elem_short} ({names}); cannot uniquely recompute {pspec['c_name']}",
+            )
 
     # 6. Enum constant checks
     enum_checks_ok = 0
@@ -971,7 +1269,13 @@ def audit_snapshot(
     # 7. PE import / export invariants
     pe_checks_total = 0
     pe_checks_ok = 0
-    if snap.pe_info:
+    if snap.pe_info is None:
+        add_warning(
+            "pe_abi",
+            "PE_CHECKS_SKIPPED",
+            "PE import/export invariants skipped (--skip-codehash)",
+        )
+    else:
         for inv in contract.get("pe_invariants", []):
             pe_checks_total += 1
             fname_low = inv["file"].lower()
@@ -1296,10 +1600,13 @@ def main(argv: list[str] | None = None) -> int:
             for e in errs:
                 print(f"error: {e}", file=sys.stderr)
             return 1
+        slot_total = sum(len(i.get("slots", [])) for i in contract.get("interfaces", []))
+        enum_vals_total = sum(len(e.get("expected_values", {})) for e in contract.get("enums", []))
         print(
-            f"msix-abi-contract.json verified against {DEFAULT_WRAPPER_SRC.relative_to(ROOT)} "
-            f"({len(contract['interfaces'])} interfaces, {len(contract['enums'])} enums, "
-            f"{len(contract['pe_invariants'])} PE invariants)"
+            f"msix-abi-contract.json source-verified against {DEFAULT_WRAPPER_SRC.relative_to(ROOT)} "
+            f"({len(contract['activatable_classes'])} classes, {len(contract['interfaces'])} interfaces, "
+            f"{slot_total} slots, {len(contract['enums'])} enums/{enum_vals_total} values, "
+            f"{len(contract['pe_invariants'])} PE invariants; WinMD/PE checks require --check)"
         )
         if not args.target:
             return 0

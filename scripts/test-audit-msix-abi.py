@@ -232,12 +232,95 @@ class AuditMsixAbiTests(unittest.TestCase):
     def test_detects_pe_import_loss_and_jsvalues_offset_warning(self) -> None:
         snap, known = build_synthetic_snapshot(self.contract)
         snap.codehashes["JavaScriptCoreV8.dll"] = "1" * 64
-        snap.pe_info["amplibraryagent.exe"].imports["rpcrt4.dll"].discard("NdrStubCall3")
+        assert snap.pe_info is not None
+        snap.pe_info["amplibraryagent.proxies.dll"].imports["rpcrt4.dll"].discard("NdrStubCall3")
         res = mod.audit_snapshot(snap, self.contract, known_hashes=known)
         self.assertTrue(any(i["code"] == "PE_IMPORT_MISSING" for i in res["issues"]))
         self.assertTrue(
             any(w["code"] == "OFFSET_RECHECK_REQUIRED" and w["file"] == "JavaScriptCoreV8.dll" for w in res["warnings"])
         )
+
+    def test_empty_pe_info_reports_missing_files_while_none_warns(self) -> None:
+        snap_empty, known = build_synthetic_snapshot(self.contract)
+        snap_empty.pe_info = {}
+        res_empty = mod.audit_snapshot(snap_empty, self.contract, known_hashes=known)
+        self.assertEqual(res_empty["verdict"], "BREAKING")
+        self.assertEqual(res_empty["stats"]["pe_checks_total"], len(self.contract["pe_invariants"]))
+        self.assertTrue(all(i["code"] == "PE_FILE_MISSING" for i in res_empty["issues"]))
+
+        snap_skip, _ = build_synthetic_snapshot(self.contract)
+        snap_skip.pe_info = None
+        snap_skip.codehashes = {}
+        res_skip = mod.audit_snapshot(snap_skip, self.contract, known_hashes=known)
+        self.assertEqual(res_skip["verdict"], "COMPATIBLE_WITH_WARNINGS")
+        self.assertTrue(any(w["code"] == "PE_CHECKS_SKIPPED" for w in res_skip["warnings"]))
+
+    def test_ambiguous_pinterface_short_name_warns(self) -> None:
+        snap, known = build_synthetic_snapshot(self.contract)
+        snap.types["AMP.Synthetic.A.IComponentModel"] = mod.TypeSpec(
+            name="AMP.Synthetic.A.IComponentModel",
+            short_name="IComponentModel",
+            category="interface",
+            guid="11111111-1111-5111-1111-111111111111",
+        )
+        snap.types["AMP.Synthetic.B.IComponentModel"] = mod.TypeSpec(
+            name="AMP.Synthetic.B.IComponentModel",
+            short_name="IComponentModel",
+            category="interface",
+            guid="22222222-2222-5222-2222-222222222222",
+        )
+        res = mod.audit_snapshot(snap, self.contract, known_hashes=known)
+        self.assertTrue(any(w["code"] == "PINTERFACE_ELEM_AMBIGUOUS" for w in res["warnings"]))
+
+    def test_verify_contract_catches_slot_class_enum_vtable_and_missing_pins(self) -> None:
+        # Mutating a vtable slot number fails verification.
+        bad_slot = copy.deepcopy(self.contract)
+        for iface in bad_slot["interfaces"]:
+            if iface["id"] == "IPlayer":
+                for s in iface["slots"]:
+                    if s["slot"] == 50:
+                        s["slot"] = 99
+        self.assertTrue(mod.verify_contract_against_sources(bad_slot))
+
+        # Mutating an activatable class name fails verification.
+        bad_cls = copy.deepcopy(self.contract)
+        bad_cls["activatable_classes"][0]["name"] = "AMP.Services.DoesNotExist"
+        self.assertTrue(mod.verify_contract_against_sources(bad_cls))
+
+        # Mutating wrapper-implemented expected_method_count fails verification.
+        bad_vtable = copy.deepcopy(self.contract)
+        for iface in bad_vtable["interfaces"]:
+            if iface["id"] == "IDialogServiceImpl":
+                iface["expected_method_count"] = 3
+        self.assertTrue(mod.verify_contract_against_sources(bad_vtable))
+
+        # Mutating an enum value fails verification.
+        bad_enum = copy.deepcopy(self.contract)
+        bad_enum["enums"][0]["expected_values"]["99"] = ["Bogus"]
+        self.assertTrue(mod.verify_contract_against_sources(bad_enum))
+
+        # Missing versions.json or identity.c fails verification (never silently skipped).
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "does-not-exist"
+            errs_v = mod.verify_contract_against_sources(self.contract, versions_path=missing)
+            self.assertTrue(any("versions.json not found" in e for e in errs_v), errs_v)
+            errs_i = mod.verify_contract_against_sources(self.contract, identity_c_path=missing)
+            self.assertTrue(any("identity.c not found" in e for e in errs_i), errs_i)
+
+    def test_extract_msix_rejects_zip_slip_paths(self) -> None:
+        for evil_name in ("../../escape.dll", r"..\..\escape.winmd", "/tmp/evil.exe", "C:/evil.dll"):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = pathlib.Path(tmp)
+                dest = base / "stage"
+                dest.mkdir()
+                zpath = base / "evil.msix"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr(evil_name, b"MZ")
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    with self.assertRaises(ValueError):
+                        mod._extract_msix_for_audit(zf, dest, want_all_codehash=True)
+                self.assertFalse((base / "escape.dll").exists())
+                self.assertFalse((base / "escape.winmd").exists())
 
     def test_side_by_side_diff_and_markdown_checklist(self) -> None:
         old_snap, known = build_synthetic_snapshot(self.contract)
@@ -251,7 +334,10 @@ class AuditMsixAbiTests(unittest.TestCase):
         audit = mod.audit_snapshot(new_snap, self.contract, known_hashes=known)
         self.assertEqual(audit["verdict"], "COMPATIBLE_WITH_WARNINGS")
         sdiff = mod.diff_snapshots(old_snap, new_snap)
-        self.assertEqual(sdiff["manifest_diff"]["version"], {"old": "1.1792.39942.0", "new": "1.1800.1.0"})
+        self.assertEqual(
+            sdiff["manifest_diff"]["version"],
+            {"old": self.contract["baseline_msix_version"], "new": "1.1800.1.0"},
+        )
         md = mod.render_markdown(audit, sdiff)
         self.assertIn("Maintainer Pin Update Checklist", md)
         self.assertIn("COUNT_OFFSET = 0x78", md)

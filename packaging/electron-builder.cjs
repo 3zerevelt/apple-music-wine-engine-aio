@@ -35,9 +35,9 @@ module.exports = {
   // resources/app/ router so setup-ui and Sidra share one bundled Electron binary.
   disableSanityCheckAsar: true,
   extraResources: [
-    { from: "../../dist/engine", to: "engine" },
-    { from: "../../dist/wine", to: "wine" },
-    { from: "../../dist/setup/bin", to: "bin" },
+    { from: process.env.AM_BUILD_ENGINE_DIR || "../../dist/engine", to: "engine" },
+    { from: process.env.AM_BUILD_WINE_DIR || "../../dist/wine", to: "wine" },
+    { from: process.env.AM_BUILD_SETUP_DIR || "../../dist/setup/bin", to: "bin" },
     { from: "../../packaging/agent", to: "agent" },
     { from: "../../packaging/setup-ui", to: "setup-ui" },
     { from: "../../versions.json", to: "versions.json" },

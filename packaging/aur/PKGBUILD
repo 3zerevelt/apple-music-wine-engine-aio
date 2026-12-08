@@ -10,7 +10,7 @@
 # Version and checksum are stamped by scripts/update-packaging.sh on release tags.
 
 pkgname=apple-music-wine-engine-aio-bin
-pkgver=0.1.0.dev
+pkgver=0.1.0dev
 _appver=0.1.0-dev
 pkgrel=1
 pkgdesc="Unofficial all-in-one Linux package for Apple Music Wine Engine + Sidra"

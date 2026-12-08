@@ -71,7 +71,7 @@ jobs:
             if [ -n "$existing_num" ]; then
               gh issue close "$existing_num" \
                 --repo "$GH_REPO" \
-                --comment "All tracked external dependencies now match \`versions.json\` ([workflow run]($RUN_URL))."
+                --comment "All actionable tracked external dependencies now match \`versions.json\` ([workflow run]($RUN_URL))."
             fi
             exit 0
           fi

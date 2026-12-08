@@ -4,6 +4,8 @@
 # copy of unmodified upstream/wine-engine. Never touches AM_PREFIX/WINEPREFIX and never modifies
 # upstream/wine-engine in place.
 set -euo pipefail
+export LC_ALL=C
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -55,12 +57,12 @@ say() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --out-dir)
-            [ $# -ge 2 ] || die "--out-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--out-dir requires a non-empty argument"
             OUT_DIR="$2"
             shift 2
             ;;
         --tarball)
-            [ $# -ge 2 ] || die "--tarball requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--tarball requires a non-empty argument"
             TARBALL="$2"
             MAKE_TARBALL=1
             shift 2
@@ -70,32 +72,32 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --stage-dir)
-            [ $# -ge 2 ] || die "--stage-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--stage-dir requires a non-empty argument"
             STAGE_DIR="$2"
             shift 2
             ;;
         --cache-dir)
-            [ $# -ge 2 ] || die "--cache-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--cache-dir requires a non-empty argument"
             CACHE_DIR="$2"
             shift 2
             ;;
         --metadata-dir)
-            [ $# -ge 2 ] || die "--metadata-dir requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--metadata-dir requires a non-empty argument"
             METADATA_DIR="$2"
             shift 2
             ;;
         --libampulse-only)
-            [ $# -ge 2 ] || die "--libampulse-only requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--libampulse-only requires a non-empty argument"
             LIBAMPULSE_ONLY_OUT="$2"
             shift 2
             ;;
         --libampulse)
-            [ $# -ge 2 ] || die "--libampulse requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--libampulse requires a non-empty argument"
             PREBUILT_LIBAMPULSE="$2"
             shift 2
             ;;
         --max-glibc)
-            [ $# -ge 2 ] || die "--max-glibc requires an argument"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--max-glibc requires a non-empty argument"
             MAX_GLIBC="$2"
             shift 2
             ;;
@@ -118,10 +120,29 @@ while [ $# -gt 0 ]; do
 done
 
 abs_path() {
-    case "$1" in
-        /*) printf '%s\n' "$1" ;;
-        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    [ -n "${1:-}" ] || die "path argument must not be empty"
+    realpath -m -- "$1"
+}
+
+assert_safe_clean_dir() {
+    local label="$1"
+    local dir="$2"
+    shift 2
+    [ -n "$dir" ] || die "refusing to remove empty $label path"
+    case "$dir" in
+        / | "${HOME:-}" | "$PWD" | "$REPO_ROOT")
+            die "refusing to clean $label at protected path: $dir"
+            ;;
     esac
+    local protected
+    for protected in "$PWD" "$REPO_ROOT" "$@"; do
+        [ -n "$protected" ] || continue
+        case "$protected" in
+            "$dir" | "$dir"/*)
+                die "refusing to clean $label ($dir): equals or contains protected path $protected"
+                ;;
+        esac
+    done
 }
 
 OUT_DIR="$(abs_path "$OUT_DIR")"
@@ -137,6 +158,9 @@ fi
 [ -z "$PREBUILT_LIBAMPULSE" ] || PREBUILT_LIBAMPULSE="$(abs_path "$PREBUILT_LIBAMPULSE")"
 if [ -n "$LIBAMPULSE_ONLY_OUT" ] && [ -n "$PREBUILT_LIBAMPULSE" ]; then
     die "--libampulse-only and --libampulse cannot be combined"
+fi
+if [ -n "$MAX_GLIBC" ] && [[ ! "$MAX_GLIBC" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    die "invalid --max-glibc version: $MAX_GLIBC (expected numeric X.Y, e.g. 2.36)"
 fi
 
 # Never touch any Wine prefix during a build-only run.
@@ -195,6 +219,9 @@ fi
 PYTHON_BIN="${AM_PYTHON:-}"
 if [ -z "$LIBAMPULSE_ONLY_OUT" ] && [ "$SKIP_AMSHIM" -eq 0 ]; then
     if [ -n "$PYTHON_BIN" ]; then
+        case "$PYTHON_BIN" in
+            */*) PYTHON_BIN="$(abs_path "$PYTHON_BIN")" ;;
+        esac
         "$PYTHON_BIN" -I -c 'import dnfile, pefile' 2>/dev/null ||
             die "AM_PYTHON=$PYTHON_BIN cannot import dnfile/pefile"
     else
@@ -221,8 +248,14 @@ if [ -n "$(git -C "$ENGINE_DIR" status --porcelain --untracked-files=no)" ]; the
     printf 'warning: upstream/wine-engine has tracked working-tree modifications; staging clean HEAD (%s)\n' "$ENGINE_COMMIT" >&2
 fi
 
+assert_safe_clean_dir "--stage-dir" "$STAGE_DIR" "$ENGINE_DIR" "$CACHE_DIR" "$METADATA_DIR" "${PREBUILT_LIBAMPULSE:-}"
+if [ -z "$LIBAMPULSE_ONLY_OUT" ]; then
+    assert_safe_clean_dir "--out-dir" "$OUT_DIR" "$ENGINE_DIR" "$CACHE_DIR" "$METADATA_DIR" "${PREBUILT_LIBAMPULSE:-}" "$STAGE_DIR"
+fi
+
+STAGE_READY=0
 cleanup() {
-    if [ "$KEEP_STAGE" -eq 0 ] && [ -d "$STAGE_DIR" ]; then
+    if [ "$STAGE_READY" -eq 1 ] && [ "$KEEP_STAGE" -eq 0 ] && [ -d "$STAGE_DIR" ]; then
         rm -rf "$STAGE_DIR"
     fi
 }
@@ -231,6 +264,7 @@ trap cleanup EXIT
 say "staging unmodified upstream/wine-engine@$ENGINE_COMMIT into $STAGE_DIR"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
+STAGE_READY=1
 git -C "$ENGINE_DIR" archive HEAD | tar -x -C "$STAGE_DIR"
 
 if [ -n "$LIBAMPULSE_ONLY_OUT" ]; then
@@ -402,6 +436,7 @@ if [ "$MAKE_TARBALL" -eq 1 ]; then
         --sort=name \
         --mtime="@$COMMIT_EPOCH" \
         --owner=0 --group=0 --numeric-owner \
+        --mode='u+rw,go=rX,a-s' \
         -C "$OUT_DIR" \
         -cf - . | gzip -n >"$TARBALL"
     printf 'tarball: %s (%s)\n' "$TARBALL" "$(sha256sum "$TARBALL" | awk '{print $1}')" >&2
