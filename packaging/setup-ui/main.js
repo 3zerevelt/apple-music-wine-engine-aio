@@ -97,16 +97,44 @@ function queryStatus() {
 
 let mainWindow = null;
 let activeChild = null;
+let activeKillPromise = null;
 let exitCodeOnClose = EXIT_CANCELLED;
+let exitingAfterClose = false;
 
-function killActiveChild() {
-  if (!activeChild) return;
-  try {
-    activeChild.kill("SIGTERM");
-  } catch {
-    // Ignore if already exited
+function killActiveChildAndWait(timeoutMs = 2500) {
+  if (activeKillPromise) return activeKillPromise;
+  const child = activeChild;
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    activeChild = null;
+    return Promise.resolve();
   }
-  activeChild = null;
+  activeKillPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (activeChild === child) activeChild = null;
+      activeKillPromise = null;
+      resolve();
+    };
+    child.once("close", finish);
+    child.once("exit", finish);
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore if already exited
+      }
+      finish();
+    }, timeoutMs);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+  return activeKillPromise;
 }
 
 function runHelper(args, eventChannel) {
@@ -238,7 +266,7 @@ function createWindow() {
   }
 
   mainWindow.on("closed", () => {
-    killActiveChild();
+    void killActiveChildAndWait();
     mainWindow = null;
   });
 }
@@ -302,6 +330,13 @@ ipcMain.handle("setup:save-settings", async (_event, opts) => {
   if (opts && typeof opts.acceptVersion === "string" && opts.acceptVersion.length > 0) {
     args.push("--accept-version", opts.acceptVersion);
   }
+  if (
+    opts &&
+    typeof opts.acceptExpectedVersion === "string" &&
+    opts.acceptExpectedVersion.length > 0
+  ) {
+    args.push("--accept-expected-version", opts.acceptExpectedVersion);
+  }
   if (opts && opts.clearAcceptVersion === true) {
     args.push("--clear-accept-version");
   }
@@ -336,7 +371,7 @@ ipcMain.handle("setup:copy-text", async (_event, text) => {
 });
 
 ipcMain.handle("setup:cancel-op", async () => {
-  killActiveChild();
+  await killActiveChildAndWait();
   return { ok: true };
 });
 
@@ -362,7 +397,7 @@ ipcMain.handle("setup:finish-close", async () => {
 
 ipcMain.handle("setup:quit-cancel", async () => {
   exitCodeOnClose = EXIT_CANCELLED;
-  killActiveChild();
+  await killActiveChildAndWait();
   app.quit();
   return { ok: true };
 });
@@ -372,6 +407,9 @@ app.whenReady().then(() => {
 });
 
 app.on("window-all-closed", () => {
-  killActiveChild();
-  app.exit(exitCodeOnClose);
+  if (exitingAfterClose) return;
+  exitingAfterClose = true;
+  killActiveChildAndWait().finally(() => {
+    app.exit(exitCodeOnClose);
+  });
 });

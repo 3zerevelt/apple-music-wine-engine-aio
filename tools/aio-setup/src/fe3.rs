@@ -2,7 +2,7 @@
 //! Direct Microsoft DisplayCatalog REST + Windows Update FE3 SOAP resolver and downloader.
 //! Uses strict TLS against SHA-256-pinned Microsoft Root Certificate Authority 2011 for FE3.
 
-use crate::config::{format_utc_iso8601, AppleMusicDep};
+use crate::config::{format_utc_iso8601, sha256_file, AppleMusicDep};
 use crate::http::{download_streaming, pinned_ca_agent, webpki_agent};
 use crate::progress::Reporter;
 use base64::Engine;
@@ -45,6 +45,7 @@ pub struct ResolvedBundle {
     pub url: String,
     pub expected_size: Option<u64>,
     pub expected_sha1_b64: Option<String>,
+    pub expected_sha256: Option<String>,
 }
 
 fn soap_header(action: &str, to_url: &str) -> String {
@@ -208,6 +209,44 @@ fn parse_ver_tuple(ver: &str) -> Vec<u64> {
     ver.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
 }
 
+#[derive(Debug, Clone)]
+struct Candidate {
+    update_id: String,
+    revision: u32,
+    moniker: String,
+    bundle_size: Option<u64>,
+    bundle_sha1_b64: Option<String>,
+}
+
+fn select_best_apple_build(updates: HashMap<String, Candidate>) -> Option<(String, Candidate)> {
+    let mut apple_builds: Vec<(Vec<u64>, u32, String, String, String, Candidate)> = updates
+        .into_values()
+        .filter_map(|c| {
+            if !c.moniker.starts_with("AppleInc.AppleMusicWin_") {
+                return None;
+            }
+            // Require a parsed .msixbundle File entry with a digest so digest-less non-bundle
+            // entries cannot fall back to an arbitrary unverified CDN URL.
+            if c.bundle_sha1_b64.as_deref().map(str::is_empty).unwrap_or(true) {
+                return None;
+            }
+            let ver = extract_version_from_moniker(&c.moniker)?;
+            let rev = c.revision;
+            let uid = c.update_id.clone();
+            let mon = c.moniker.clone();
+            Some((parse_ver_tuple(&ver), rev, uid, mon, ver, c))
+        })
+        .collect();
+    // Deterministic ordering independent of HashMap iteration order.
+    apple_builds.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    apple_builds.pop().map(|(_, _, _, _, ver, c)| (ver, c))
+}
+
 fn extract_version_from_moniker(moniker: &str) -> Option<String> {
     for part in moniker.split('_') {
         let nums: Vec<&str> = part.split('.').collect();
@@ -244,6 +283,7 @@ pub fn resolve_apple_music_bundle(
                 url,
                 expected_size: Some(cfg.fe3.bundle_size),
                 expected_sha1_b64: Some(cfg.fe3.bundle_sha1_b64.clone()),
+                expected_sha256: cfg.fe3.bundle_sha256.clone(),
             });
         }
         Ok(None) => {
@@ -320,14 +360,6 @@ pub fn resolve_apple_music_bundle(
     let sync_xml = fe3_post(&fe3_agent, FE3_URL, &sync_body)?;
     let sync_doc =
         Document::parse(&sync_xml).map_err(|e| format!("invalid FE3 SyncUpdates XML: {e}"))?;
-
-    struct Candidate {
-        update_id: String,
-        revision: u32,
-        moniker: String,
-        bundle_size: Option<u64>,
-        bundle_sha1_b64: Option<String>,
-    }
 
     let mut updates: HashMap<String, Candidate> = HashMap::new();
     for ui in sync_doc
@@ -413,21 +445,8 @@ pub fn resolve_apple_music_bundle(
         }
     }
 
-    let mut apple_builds: Vec<(Vec<u64>, String, Candidate)> = updates
-        .into_values()
-        .filter_map(|c| {
-            if !c.moniker.starts_with("AppleInc.AppleMusicWin_") {
-                return None;
-            }
-            let ver = extract_version_from_moniker(&c.moniker)?;
-            Some((parse_ver_tuple(&ver), ver, c))
-        })
-        .collect();
-    apple_builds.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let (_, version, best) = apple_builds
-        .pop()
-        .ok_or_else(|| "FE3 SyncUpdates returned no AppleInc.AppleMusicWin builds".to_string())?;
+    let (version, best) = select_best_apple_build(updates)
+        .ok_or_else(|| "FE3 SyncUpdates returned no AppleInc.AppleMusicWin .msixbundle builds".to_string())?;
 
     let url = resolve_file_url(
         &fe3_agent,
@@ -442,6 +461,7 @@ pub fn resolve_apple_music_bundle(
         url,
         expected_size: best.bundle_size,
         expected_sha1_b64: best.bundle_sha1_b64,
+        expected_sha256: None,
     })
 }
 
@@ -457,20 +477,32 @@ pub fn download_bundle(
         .join(format!("AppleMusicWin_{}.msixbundle", resolved.version));
 
     if dest.is_file() {
-        if let Some(ref want_b64) = resolved.expected_sha1_b64 {
-            if let Ok(mut f) = fs::File::open(&dest) {
-                let mut h = Sha1::new();
-                if std::io::copy(&mut f, &mut h).is_ok() {
-                    let got = base64::engine::general_purpose::STANDARD.encode(h.finalize());
-                    if got == *want_b64 {
-                        reporter.info(&format!(
-                            "reusing cached verified Apple Music {} bundle",
-                            resolved.version
-                        ));
-                        return Ok(dest);
-                    }
-                }
-            }
+        let size_ok = resolved
+            .expected_size
+            .map(|sz| fs::metadata(&dest).map(|m| m.len() == sz).unwrap_or(false))
+            .unwrap_or(true);
+        let hash_ok = if let Some(ref want_256) = resolved.expected_sha256 {
+            sha256_file(&dest)
+                .map(|got| got.eq_ignore_ascii_case(want_256))
+                .unwrap_or(false)
+        } else if let Some(ref want_b64) = resolved.expected_sha1_b64 {
+            fs::File::open(&dest)
+                .ok()
+                .and_then(|mut f| {
+                    let mut h = Sha1::new();
+                    std::io::copy(&mut f, &mut h).ok()?;
+                    Some(base64::engine::general_purpose::STANDARD.encode(h.finalize()) == *want_b64)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if size_ok && hash_ok {
+            reporter.info(&format!(
+                "reusing cached verified Apple Music {} bundle",
+                resolved.version
+            ));
+            return Ok(dest);
         }
     }
 
@@ -480,6 +512,15 @@ pub fn download_bundle(
     ));
     let dl = download_streaming(&resolved.url, &dest, resolved.expected_size, stage_id, reporter)?;
 
+    if let Some(ref want_256) = resolved.expected_sha256 {
+        if !dl.sha256_hex.eq_ignore_ascii_case(want_256) {
+            let _ = fs::remove_file(&dest);
+            return Err(format!(
+                "downloaded bundle SHA-256 mismatch: got {}, expected {want_256}",
+                dl.sha256_hex
+            ));
+        }
+    }
     if let Some(ref want_b64) = resolved.expected_sha1_b64 {
         let got_b64 = base64::engine::general_purpose::STANDARD.encode(dl.sha1_bytes);
         if got_b64 != *want_b64 {
@@ -500,4 +541,133 @@ pub fn download_bundle(
     }
 
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::sha256_hex;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aio-fe3-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn spawn_single_http_server(body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}/bundle.msixbundle")
+    }
+
+    #[test]
+    fn nit1_download_bundle_verifies_pinned_sha256_and_removes_bad_file() {
+        let d = tmp_dir("sha256");
+        let payload = b"synthetic-bundle-bytes-v1".to_vec();
+        let good_sha256 = sha256_hex(&payload);
+        let good_sha1 = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(&payload));
+
+        // Mismatched SHA-256 fails and deletes the downloaded file even when SHA-1 matches.
+        let url_bad = spawn_single_http_server(payload.clone());
+        let bad_resolved = ResolvedBundle {
+            version: "1.1792.39942.0".to_string(),
+            url: url_bad,
+            expected_size: Some(payload.len() as u64),
+            expected_sha1_b64: Some(good_sha1.clone()),
+            expected_sha256: Some("0".repeat(64)),
+        };
+        let err = download_bundle(&bad_resolved, &d, "download_msix", Reporter::new(false))
+            .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+        assert!(!d.join("downloads/AppleMusicWin_1.1792.39942.0.msixbundle").exists());
+
+        // Matching SHA-256 succeeds and reuses cache without touching network on second call.
+        let url_good = spawn_single_http_server(payload.clone());
+        let good_resolved = ResolvedBundle {
+            version: "1.1792.39942.0".to_string(),
+            url: url_good,
+            expected_size: Some(payload.len() as u64),
+            expected_sha1_b64: Some(good_sha1),
+            expected_sha256: Some(good_sha256),
+        };
+        let p1 = download_bundle(&good_resolved, &d, "download_msix", Reporter::new(false))
+            .expect("good bundle sha256 must pass");
+        assert!(p1.is_file());
+
+        // Second call uses a dead URL to prove verified SHA-256 cache reuse succeeded.
+        let cached_resolved = ResolvedBundle {
+            url: "http://127.0.0.1:1/unreachable".to_string(),
+            ..good_resolved
+        };
+        let p2 = download_bundle(&cached_resolved, &d, "download_msix", Reporter::new(false))
+            .expect("cached sha256 bundle must be reused");
+        assert_eq!(p1, p2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cut1_select_best_apple_build_skips_digestless_and_is_deterministic() {
+        for round in 0..20u32 {
+            let mut map = HashMap::new();
+            // Higher version but NO bundle digest -> must be ignored.
+            map.insert(
+                format!("nodigest-{round}"),
+                Candidate {
+                    update_id: "ffff".into(),
+                    revision: 9,
+                    moniker: "AppleInc.AppleMusicWin_1.9999.0.0_neutral_~_nzyj5cx40ttqa".into(),
+                    bundle_size: None,
+                    bundle_sha1_b64: None,
+                },
+            );
+            // Two equal-version entries with different revisions / update_ids.
+            map.insert(
+                format!("a-{round}"),
+                Candidate {
+                    update_id: "aaaa".into(),
+                    revision: 1,
+                    moniker: "AppleInc.AppleMusicWin_1.1792.40000.0_neutral_~_nzyj5cx40ttqa".into(),
+                    bundle_size: Some(100),
+                    bundle_sha1_b64: Some("digestA=".into()),
+                },
+            );
+            map.insert(
+                format!("b-{round}"),
+                Candidate {
+                    update_id: "bbbb".into(),
+                    revision: 2,
+                    moniker: "AppleInc.AppleMusicWin_1.1792.40000.0_neutral_~_nzyj5cx40ttqa".into(),
+                    bundle_size: Some(200),
+                    bundle_sha1_b64: Some("digestB=".into()),
+                },
+            );
+            let (ver, best) = select_best_apple_build(map).expect("must find best bundle");
+            assert_eq!(ver, "1.1792.40000.0");
+            assert_eq!(best.update_id, "bbbb");
+            assert_eq!(best.revision, 2);
+            assert_eq!(best.bundle_sha1_b64.as_deref(), Some("digestB="));
+        }
+    }
 }

@@ -103,12 +103,33 @@ def main() -> int:
     if rw.get("sha256") and not re.fullmatch(r"[0-9a-f]{64}", rw["sha256"]):
         fail(f"versions.json runtime_wine.sha256 is not a 64-char lowercase hex digest", errors)
 
+    am = versions["runtime_deps"]["apple_music"]
+    if not am.get("sha256") or not re.fullmatch(r"[0-9a-f]{64}", am["sha256"]):
+        fail("versions.json runtime_deps.apple_music.sha256 must be a pinned 64-char lowercase hex digest", errors)
+    contract_path = ROOT / "scripts/msix-abi-contract.json"
+    if contract_path.is_file():
+        pid = json.loads(contract_path.read_text(encoding="utf-8")).get("package_identity", {})
+        if am.get("identity_name") != pid.get("name"):
+            fail(
+                f"versions.json runtime_deps.apple_music.identity_name={am.get('identity_name')!r} "
+                f"!= msix-abi-contract.json package_identity.name={pid.get('name')!r}",
+                errors,
+            )
+        if am.get("publisher") != pid.get("publisher"):
+            fail(
+                f"versions.json runtime_deps.apple_music.publisher={am.get('publisher')!r} "
+                f"!= msix-abi-contract.json package_identity.publisher={pid.get('publisher')!r}",
+                errors,
+            )
+
     vc = versions["runtime_deps"]["vcrun2022"]
     if not vc.get("sha256") or not re.fullmatch(r"[0-9a-f]{64}", vc["sha256"]):
         fail("versions.json runtime_deps.vcrun2022.sha256 must be a pinned 64-char lowercase hex digest", errors)
-    fe3 = versions["runtime_deps"]["apple_music"].get("fe3", {})
+    fe3 = am.get("fe3", {})
     if not fe3.get("root_ca_sha256") or not re.fullmatch(r"[0-9a-f]{64}", fe3["root_ca_sha256"]):
         fail("versions.json runtime_deps.apple_music.fe3.root_ca_sha256 must be a pinned 64-char lowercase hex digest", errors)
+    if not fe3.get("bundle_sha256") or not re.fullmatch(r"[0-9a-f]{64}", fe3["bundle_sha256"]):
+        fail("versions.json runtime_deps.apple_music.fe3.bundle_sha256 must be a pinned 64-char lowercase hex digest", errors)
 
     # 7. AUR PKGBUILD, .SRCINFO, and flake.nix consistency
     pkgbuild_path = ROOT / "packaging/aur/PKGBUILD"

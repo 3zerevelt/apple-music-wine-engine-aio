@@ -15,6 +15,13 @@ export AM_AGENT_DIR="$BUNDLE_DIR/agent"
 export AM_SETUP_BIN="$BUNDLE_DIR/bin/aio-setup"
 export AM_VERSIONS_FILE="$BUNDLE_DIR/versions.json"
 
+# Pin bundled Wine binaries when present so inherited shell WINE/WINESERVER vars
+# (e.g. WINE=wine) never break or bypass the bundled pure-WoW64 runtime.
+if [ -x "$AM_WINE_DIR/bin/wine" ] && [ -x "$AM_WINE_DIR/bin/wineserver" ]; then
+    export WINE="$AM_WINE_DIR/bin/wine"
+    export WINESERVER="$AM_WINE_DIR/bin/wineserver"
+fi
+
 export AM_PREFIX="${AM_PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/apple-music-wine-engine-aio/prefix}"
 export AM_CONFIG_DIR="${AM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/apple-music-wine-engine-aio}"
 export AM_CACHE_DIR="${AM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/apple-music-wine-engine-aio}"
@@ -95,16 +102,19 @@ run_wizard() {
 
 try_refresh_shims() {
     set +e
-    _err="$("$AM_SETUP_BIN" refresh-shims 2>&1)"
+    _err="$("$AM_SETUP_BIN" refresh-shims --wait 10 2>&1)"
     _rc=$?
     set -e
-    if [ "$_rc" -ne 0 ]; then
-        "$AM_SETUP_BIN" record-startup --state failed --attempt 1 --max-attempts 1 \
-            --exit-code "$_rc" --reason shims_refresh_failed \
-            --detail "${_err:-Failed to refresh bundled LGPL compatibility shims.}" \
-            >/dev/null 2>&1 || true
-        run_wizard recover
+    # rc 0 = refreshed/up-to-date; rc 2 = prefix busy (active/closing instance);
+    # rc 3 = prefix not initialized/incomplete (handled by Setup wizard, not Recovery).
+    if [ "$_rc" -eq 0 ] || [ "$_rc" -eq 2 ] || [ "$_rc" -eq 3 ]; then
+        return 0
     fi
+    "$AM_SETUP_BIN" record-startup --state failed --attempt 1 --max-attempts 1 \
+        --exit-code "$_rc" --reason shims_refresh_failed \
+        --detail "${_err:-Failed to refresh bundled LGPL compatibility shims.}" \
+        >/dev/null 2>&1 || true
+    run_wizard recover
 }
 
 if [ "${1:-}" = "--setup" ]; then
@@ -122,6 +132,7 @@ elif [ "${1:-}" = "--recover" ]; then
 elif [ "${AM_SKIP_SETUP:-0}" != 1 ] && [ -x "$AM_SETUP_BIN" ]; then
     STATUS_OUT="$("$AM_SETUP_BIN" status 2>/dev/null || true)"
     READY="$(printf '%s\n' "$STATUS_OUT" | sed -n 's/^ready=//p' | head -n 1)"
+    NEEDS_SETUP="$(printf '%s\n' "$STATUS_OUT" | sed -n 's/^needs_setup=//p' | head -n 1)"
     SHIMS_OK="$(printf '%s\n' "$STATUS_OUT" | sed -n 's/^shims_up_to_date=//p' | head -n 1)"
     APP_OK="$(printf '%s\n' "$STATUS_OUT" | sed -n 's/^app_installed=//p' | head -n 1)"
     VER_MISMATCH="$(printf '%s\n' "$STATUS_OUT" | sed -n 's/^version_mismatch=//p' | head -n 1)"
@@ -134,8 +145,8 @@ elif [ "${AM_SKIP_SETUP:-0}" != 1 ] && [ -x "$AM_SETUP_BIN" ]; then
             try_refresh_shims
         fi
     else
-        # Auto-refresh shims silently before launching sign-in wizard if app is installed.
-        if [ "$APP_OK" = "true" ] && [ "$SHIMS_OK" = "false" ]; then
+        # Auto-refresh shims silently before launching sign-in wizard only when prefix setup is complete.
+        if [ "$NEEDS_SETUP" = "false" ] && [ "$APP_OK" = "true" ] && [ "$SHIMS_OK" = "false" ]; then
             try_refresh_shims
         fi
         run_wizard auto

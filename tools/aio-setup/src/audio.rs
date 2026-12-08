@@ -2,12 +2,16 @@
 //! Host audio stack probing (PipeWire `clock.allowed-rates`, `pactl info`, and
 //! conflicting `pipewire-pulse` `pulse.fix.rate` rules) plus runtime env resolution.
 
+use crate::config::is_cancelled;
 use crate::settings::{DynamicSampleRateMode, UserSettings};
 use serde::Serialize;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const STANDARD_RATES: &[u32] = &[44100, 48000, 88200, 96000, 176400, 192000];
 
@@ -175,7 +179,7 @@ pub fn classify_audio(
         .map(|s| s.to_ascii_lowercase().contains("pipewire"))
         .unwrap_or(false);
 
-    if pw.is_some() || server_is_pw {
+    if server_is_pw || (server_name.is_none() && pw.is_some()) {
         let pw_info = pw.unwrap_or_default();
         let default_rate = pw_info.clock_rate.or(pactl_rate);
         let force_rate = pw_info.force_rate;
@@ -286,18 +290,62 @@ pub fn classify_audio(
     }
 }
 
-fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
+const AUDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_PROBE_STDOUT_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn run_capture_with_timeout(
+    cmd: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(cmd)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a bounded reader thread so large probe output cannot
+    // deadlock the child on a full pipe buffer while we enforce the deadline.
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_PROBE_STDOUT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if is_cancelled() || Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let buf = reader.join().ok()?;
+    let st = status?;
+    if !st.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
+    run_capture_with_timeout(cmd, args, AUDIO_PROBE_TIMEOUT)
 }
 
 pub fn probe_audio() -> AudioProbeReport {
@@ -362,5 +410,53 @@ pub fn resolve_runtime_env(
         dynamic_rate_enabled: enabled,
         dynamic_rate_reason: reason,
         allowed_rates,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f10_audio_probe_times_out_wedged_command_and_handles_large_output() {
+        let start = Instant::now();
+        let res = run_capture_with_timeout("sh", &["-c", "sleep 30"], Duration::from_millis(250));
+        assert!(res.is_none(), "wedged probe must return None");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wedged probe took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Output larger than the 64 KiB Linux pipe buffer must not deadlock.
+        let big = run_capture_with_timeout(
+            "sh",
+            &["-c", "head -c 131072 /dev/zero | tr '\\0' 'A'"],
+            Duration::from_secs(3),
+        )
+        .expect("128 KiB stdout must complete without pipe deadlock");
+        assert_eq!(big.len(), 131_072);
+    }
+
+    #[test]
+    fn cut3_real_pulseaudio_alongside_pipewire_daemon_is_classified_as_pulseaudio() {
+        let pw = PwMetadataInfo {
+            clock_rate: Some(48000),
+            force_rate: Some(0),
+            allowed_rates: vec![44100, 48000, 96000],
+        };
+        let rep = classify_audio(
+            Some(pw.clone()),
+            Some("pulseaudio".to_string()),
+            Some(48000),
+            vec![],
+        );
+        assert_eq!(rep.backend, "pulseaudio");
+        assert!(!rep.supports_dynamic_rates);
+
+        // When pactl is absent (server_name=None), PipeWire metadata still classifies as PipeWire.
+        let rep_pw_only = classify_audio(Some(pw), None, None, vec![]);
+        assert_eq!(rep_pw_only.backend, "pipewire-dynamic");
+        assert!(rep_pw_only.supports_dynamic_rates);
     }
 }

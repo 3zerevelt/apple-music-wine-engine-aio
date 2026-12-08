@@ -123,11 +123,13 @@ fn parse_pe(data: &[u8]) -> Result<ParsedPe, String> {
     })
 }
 
-fn adjust_file_alignment(ptr: u32, file_alignment: u32) -> usize {
-    if file_alignment > 0x200 && ptr % 0x200 != 0 {
-        ((ptr / 0x200) * 0x200) as usize
+/// Match `pefile.SectionStructure.get_PointerToRawData_adj()` (`val & ~0x1FF`,
+/// with the `LdrpWx86FormatVirtualImage` exception when `SectionAlignment < 0x1000`).
+fn adjust_pointer_to_raw_data(s: &PeSection, section_alignment: u32) -> usize {
+    if section_alignment < 0x1000 && s.pointer_to_raw_data == s.virtual_address {
+        s.virtual_address as usize
     } else {
-        ptr as usize
+        (s.pointer_to_raw_data & !0x1ff) as usize
     }
 }
 
@@ -145,7 +147,7 @@ pub fn pe_section_hash(data: &[u8]) -> Result<String, String> {
 
         let raw_ptr = s.pointer_to_raw_data as usize;
         let raw_size = s.size_of_raw_data as usize;
-        let adj_ptr = adjust_file_alignment(s.pointer_to_raw_data, pe.file_alignment);
+        let adj_ptr = adjust_pointer_to_raw_data(s, pe.section_alignment);
         let end = adj_ptr
             .saturating_add(raw_size)
             .min(raw_ptr.saturating_add(raw_size))
@@ -165,10 +167,11 @@ pub fn codehash_dir(stage_dir: &Path) -> Result<String, String> {
 
     let mut out = String::new();
     for (rel, path) in entries {
-        let low = path
+        let raw_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("")
+            .unwrap_or("");
+        let low = crate::msix::percent_decode(raw_name)?
             .to_ascii_lowercase();
         let data =
             fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -203,7 +206,9 @@ fn collect_codehash_files(
             collect_codehash_files(root, &path, out)?;
         } else if ft.is_file() {
             let fname = entry.file_name();
-            let low = fname.to_string_lossy().to_ascii_lowercase();
+            let raw_name = fname.to_string_lossy();
+            let decoded_name = crate::msix::percent_decode(&raw_name)?;
+            let low = decoded_name.to_ascii_lowercase();
             if low == "applemusic.exe"
                 || !(low.ends_with(".dll") || low.ends_with(".exe") || low.ends_with(".winmd"))
             {
@@ -246,9 +251,20 @@ pub fn add_import(src: &Path, dst: &Path, dll: &str, func: &str) -> Result<usize
     if pe.num_rva_and_sizes <= 11 {
         return Err("PE has too few data directories".to_string());
     }
+    if pe
+        .data_dir_offset
+        .checked_add(12 * 8)
+        .map(|end| end > buf.len())
+        .unwrap_or(true)
+    {
+        return Err("PE data directory table truncated".to_string());
+    }
 
     let fa = pe.file_alignment as usize;
     let sa = pe.section_alignment as usize;
+    if fa == 0 || sa == 0 {
+        return Err("PE has zero file or section alignment".to_string());
+    }
 
     // IMAGE_DIRECTORY_ENTRY_IMPORT = index 1
     let imp_off = pe.data_dir_offset + 1 * 8;
@@ -257,7 +273,16 @@ pub fn add_import(src: &Path, dst: &Path, dll: &str, func: &str) -> Result<usize
 
     let old_off = rva_to_file_offset(&pe, imp_rva)
         .ok_or_else(|| format!("cannot map import directory RVA 0x{imp_rva:x}"))?;
-    let old_end = (old_off + imp_size).min(buf.len());
+    if old_off > buf.len() {
+        return Err(format!(
+            "PE import directory file offset 0x{old_off:x} is beyond EOF (0x{:x})",
+            buf.len()
+        ));
+    }
+    let old_end = old_off
+        .checked_add(imp_size)
+        .ok_or_else(|| "PE import directory size overflow".to_string())?
+        .min(buf.len());
     let old = &buf[old_off..old_end];
 
     let mut descs: Vec<[u8; 20]> = Vec::new();
@@ -317,7 +342,11 @@ pub fn add_import(src: &Path, dst: &Path, dll: &str, func: &str) -> Result<usize
 
     let sh_off = last.header_offset + 40;
     let first_raw = pe.sections[0].pointer_to_raw_data as usize;
-    if sh_off + 40 > pe.size_of_headers as usize || sh_off + 40 > first_raw {
+    if sh_off
+        .checked_add(40)
+        .map(|end| end > pe.size_of_headers as usize || end > first_raw || end > buf.len())
+        .unwrap_or(true)
+    {
         return Err("no room for another PE section header".to_string());
     }
 
@@ -355,7 +384,7 @@ pub fn add_import(src: &Path, dst: &Path, dll: &str, func: &str) -> Result<usize
     write_u32_le(&mut buf, sec_off, 0);
     write_u32_le(&mut buf, sec_off + 4, 0);
 
-    if sig_len > 0 && sig_off + sig_len == buf.len() && sig_off >= new_raw {
+    if sig_len > 0 && sig_off.checked_add(sig_len) == Some(buf.len()) && sig_off >= new_raw {
         buf.truncate(sig_off);
     }
     if buf.len() > new_raw {
@@ -375,12 +404,11 @@ pub fn patch_ndr_stub_call(src: &Path, dst: &Path) -> Result<(), String> {
     let needle = b"NdrStubCall3\0";
     let repl = b"NdrStubCall2\0";
 
-    let mut hits = Vec::new();
-    for i in 0..=data.len().saturating_sub(needle.len()) {
-        if &data[i..i + needle.len()] == needle {
-            hits.push(i);
-        }
-    }
+    let hits: Vec<usize> = data
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == needle).then_some(i))
+        .collect();
     if hits.len() != 1 {
         return Err(format!(
             "expected exactly 1 occurrence of NdrStubCall3\\0 in {}, found {}",
@@ -391,4 +419,86 @@ pub fn patch_ndr_stub_call(src: &Path, dst: &Path) -> Result<(), String> {
     let pos = hits[0];
     data[pos..pos + repl.len()].copy_from_slice(repl);
     fs::write(dst, &data).map_err(|e| format!("cannot write {}: {e}", dst.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aio-pe-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn nit3_patch_ndr_short_files_and_malformed_pe_add_import_do_not_panic() {
+        let d = tmp_dir("nit3-pe");
+        let src = d.join("short.dll");
+        let dst = d.join("out.dll");
+
+        // Empty and < 13 byte files must return Err, never panic.
+        for body in [&b""[..], &b"tiny"[..], &b"NdrStubCall3"[..]] {
+            fs::write(&src, body).unwrap();
+            assert!(patch_ndr_stub_call(&src, &dst).is_err());
+        }
+
+        // Crafted PE32+ where import directory maps past EOF must return Err, never panic.
+        let mut pe = vec![0u8; 0x300];
+        pe[0..2].copy_from_slice(b"MZ");
+        write_u32_le(&mut pe, 0x3c, 0x80);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        write_u16_le(&mut pe, coff + 2, 1); // 1 section
+        write_u16_le(&mut pe, coff + 16, 0xf0); // optional header size
+        let opt = coff + 20;
+        write_u16_le(&mut pe, opt, 0x20b); // PE32+
+        write_u32_le(&mut pe, opt + 32, 0x1000); // SectionAlignment
+        write_u32_le(&mut pe, opt + 36, 0x200); // FileAlignment
+        write_u32_le(&mut pe, opt + 60, 0x200); // SizeOfHeaders
+        write_u32_le(&mut pe, opt + 108, 16); // NumberOfRvaAndSizes
+        // IMPORT directory RVA = 0x1000, size = 40
+        write_u32_le(&mut pe, opt + 112 + 8, 0x1000);
+        write_u32_le(&mut pe, opt + 112 + 12, 40);
+        // Section header points past EOF (pointer_to_raw_data = 0x9000 > 0x300).
+        let sh = opt + 0xf0;
+        pe[sh..sh + 5].copy_from_slice(b".text");
+        write_u32_le(&mut pe, sh + 8, 0x1000);
+        write_u32_le(&mut pe, sh + 12, 0x1000);
+        write_u32_le(&mut pe, sh + 16, 0x200);
+        write_u32_le(&mut pe, sh + 20, 0x9000);
+
+        let pe_src = d.join("bad.exe");
+        fs::write(&pe_src, &pe).unwrap();
+        let err = add_import(&pe_src, &dst, "ampkg.dll", "ampkg_init").unwrap_err();
+        assert!(err.contains("beyond EOF"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nit8_pointer_to_raw_data_alignment_matches_pefile() {
+        let s = PeSection {
+            header_offset: 0,
+            name: *b".text\0\0\0",
+            virtual_size: 0x100,
+            virtual_address: 0x1000,
+            size_of_raw_data: 0x100,
+            pointer_to_raw_data: 0x240,
+        };
+        assert_eq!(adjust_pointer_to_raw_data(&s, 0x1000), 0x200);
+
+        let low_align = PeSection {
+            virtual_address: 0x240,
+            ..s
+        };
+        assert_eq!(adjust_pointer_to_raw_data(&low_align, 0x200), 0x240);
+    }
 }

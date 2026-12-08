@@ -59,6 +59,8 @@
     "apple_music": {
       "store_product_id": "9PFHDD62MXS1",
       "package_family_name": "AppleInc.AppleMusicWin_nzyj5cx40ttqa",
+      "identity_name": "AppleInc.AppleMusicWin",
+      "publisher": "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75",
       "wu_category_id": "cf497837-70f4-4c2a-9b9d-3d5767379bb1",
       "channel": "Retail",
       "architecture": "x64",
@@ -70,6 +72,7 @@
         "revision": 1,
         "bundle_size": 437511185,
         "bundle_sha1_b64": "NFcDOvzs0Hn6byEt9ub6WyBl8vo=",
+        "bundle_sha256": "b002c8de460d296f6d8b800c0793a92bb3b4cf0cdb60a24dc5d8e140a2d7d3bb",
         "root_ca_url": "https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt",
         "root_ca_sha256": "847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61"
       }

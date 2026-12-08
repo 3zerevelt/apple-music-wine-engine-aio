@@ -54,6 +54,8 @@ pub struct UserSettings {
     pub dynamic_sample_rate: DynamicSampleRateMode,
     #[serde(default)]
     pub accepted_apple_music_version: Option<String>,
+    #[serde(default)]
+    pub accepted_for_expected_version: Option<String>,
 }
 
 impl Default for UserSettings {
@@ -62,6 +64,7 @@ impl Default for UserSettings {
             schema_version: default_schema_version(),
             dynamic_sample_rate: DynamicSampleRateMode::Auto,
             accepted_apple_music_version: None,
+            accepted_for_expected_version: None,
         }
     }
 }
@@ -85,11 +88,25 @@ pub struct StartupStatus {
     pub safe_log_tail: Vec<String>,
 }
 
-pub fn read_settings(paths: &AppPaths) -> UserSettings {
-    let Ok(bytes) = fs::read(paths.settings_file()) else {
-        return UserSettings::default();
+pub fn read_settings_strict(paths: &AppPaths) -> Result<UserSettings, String> {
+    let path = paths.settings_file();
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UserSettings::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))
+}
+
+pub fn read_settings(paths: &AppPaths) -> UserSettings {
+    match read_settings_strict(paths) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("warning: {e}; using default settings");
+            UserSettings::default()
+        }
+    }
 }
 
 pub fn write_settings(paths: &AppPaths, settings: &UserSettings) -> Result<(), String> {
@@ -116,24 +133,27 @@ pub fn clear_startup_status(paths: &AppPaths) {
 /// Extract strictly credential-free audio/engine status lines from an `amd.log` file.
 /// Never retains HTTP request lines, cookies, tokens, or account identifiers.
 pub fn filter_safe_log_tail(log_text: &str, max_lines: usize) -> Vec<String> {
-    const ALLOW: &[&str] = &[
+    const ALLOW_CONTAINS: &[&str] = &[
         "ampkg:",
         "ampulse:",
         "wrapper: SERVE ",
         "wrapper: playback service",
         "wrapper: clock:",
-        "error:",
-        "amd: ",
     ];
+    const ALLOW_PREFIX: &[&str] = &["error:", "amd: "];
     const DENY_LOWER: &[&str] = &[
         "cookie",
         "authorization",
+        "bearer",
         "apple.com",
         "mzstatic",
         "password",
         "dsid",
         "x-dsid",
+        "x-apple-",
         "media-user-token",
+        "access_token",
+        "auth_token",
     ];
 
     let mut kept = Vec::new();
@@ -142,7 +162,9 @@ pub fn filter_safe_log_tail(log_text: &str, max_lines: usize) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        if !ALLOW.iter().any(|pat| line.contains(pat)) {
+        let allowed = ALLOW_CONTAINS.iter().any(|pat| line.contains(pat))
+            || ALLOW_PREFIX.iter().any(|pre| line.starts_with(pre));
+        if !allowed {
             continue;
         }
         let lower = line.to_ascii_lowercase();
@@ -176,7 +198,8 @@ pub fn write_startup_status(
     fs::create_dir_all(&paths.cache_dir)
         .map_err(|e| format!("cannot create {}: {e}", paths.cache_dir.display()))?;
     let safe_log_tail = log_path
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| fs::read(p).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map(|txt| filter_safe_log_tail(&txt, 16))
         .unwrap_or_default();
 
@@ -197,4 +220,69 @@ pub fn write_startup_status(
     data.push(b'\n');
     fs::write(&tmp, &data).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, &target).map_err(|e| format!("failed to commit {}: {e}", target.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aio-settings-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn paths_in(d: &Path) -> AppPaths {
+        AppPaths {
+            prefix: d.join("prefix"),
+            config_dir: d.join("config"),
+            cache_dir: d.join("cache"),
+            log_dir: d.join("logs"),
+            engine_dir: None,
+            wine_dir: None,
+            versions_file: None,
+            known_build_file: None,
+        }
+    }
+
+    #[test]
+    fn nit2_and_refuted2_non_utf8_log_preserves_safe_tail_and_blocks_midline_error_and_bearer() {
+        let d = tmp_dir("nit2-log");
+        let paths = paths_in(&d);
+        let log = d.join("amd.log");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"binary garbage \xff\xfe line\n");
+        raw.extend_from_slice(b"12:00:00 ampkg: per-track output rate on\n");
+        raw.extend_from_slice(b"error: real shell error prefix\n");
+        raw.extend_from_slice(b"{\"status\":\"error: leaked user@example.com\"}\n");
+        raw.extend_from_slice(b"ampkg: Authorization: Bearer supersecret\n");
+        fs::write(&log, &raw).unwrap();
+
+        write_startup_status(&paths, "failed", 1, 3, 4, "agent_timeout", "detail", Some(&log))
+            .unwrap();
+        let st = read_startup_status(&paths).unwrap();
+        assert_eq!(st.safe_log_tail.len(), 2, "tail={:?}", st.safe_log_tail);
+        assert!(st.safe_log_tail[0].contains("ampkg: per-track output rate on"));
+        assert_eq!(st.safe_log_tail[1], "error: real shell error prefix");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nit4_corrupt_settings_json_fails_strict_read() {
+        let d = tmp_dir("nit4-corrupt");
+        let paths = paths_in(&d);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.settings_file(), b"{ invalid json,").unwrap();
+        let err = read_settings_strict(&paths).unwrap_err();
+        assert!(err.contains("invalid JSON"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&d);
+    }
 }

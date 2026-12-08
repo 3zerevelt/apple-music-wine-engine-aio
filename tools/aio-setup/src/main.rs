@@ -16,6 +16,7 @@ mod vcredist;
 use config::AppPaths;
 use progress::Reporter;
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -32,7 +33,7 @@ Commands:
   record-startup [--clear | --state ...]   Atomically record sanitized engine startup status
   bootstrap [--msix PATH] [--allow-untested] [--json-progress]
                                            Download/verify Apple Music + VC++ 2022 + CA and init prefix
-  refresh-shims [--force] [--json-progress]
+  refresh-shims [--force] [--wait SECS] [--json-progress]
                                            Update bundled LGPL shims in an existing prefix
   signin [--timeout SECS] [--json-progress]
                                            Run interactive AuthKitWin Apple ID sign-in
@@ -43,31 +44,67 @@ Commands:
     );
 }
 
-fn run() -> Result<(), (String, String)> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+struct CmdError {
+    code: u8,
+    stage: String,
+    msg: String,
+}
+
+impl CmdError {
+    fn fail(stage: &str, msg: String) -> Self {
+        Self {
+            code: 1,
+            stage: stage.to_string(),
+            msg,
+        }
+    }
+
+    fn with_code(code: u8, stage: &str, msg: String) -> Self {
+        Self {
+            code,
+            stage: stage.to_string(),
+            msg,
+        }
+    }
+}
+
+fn os_as_str<'a>(arg: &'a OsString, context: &str) -> Result<&'a str, String> {
+    arg.to_str()
+        .ok_or_else(|| format!("non-UTF-8 argument for {context}"))
+}
+
+fn has_os_flag(args: &[OsString], flag: &str) -> bool {
+    args.iter().any(|a| a.to_str() == Some(flag))
+}
+
+fn run() -> Result<(), CmdError> {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    if args.is_empty()
+        || args[0].to_str() == Some("-h")
+        || args[0].to_str() == Some("--help")
+    {
         print_usage();
         return Ok(());
     }
-    if args[0] == "--version" {
+    if args[0].to_str() == Some("--version") {
         println!("aio-setup {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
-    let cmd = args[0].as_str();
+    let cmd = os_as_str(&args[0], "command").map_err(|e| CmdError::fail("args", e))?;
     let rest = &args[1..];
-    let json_progress = rest.iter().any(|a| a == "--json-progress");
+    let json_progress = has_os_flag(rest, "--json-progress");
     let reporter = Reporter::new(json_progress);
 
-    let paths = AppPaths::resolve().map_err(|e| ("init".to_string(), e))?;
+    let paths = AppPaths::resolve().map_err(|e| CmdError::fail("init", e))?;
 
     match cmd {
         "status" => {
-            let as_json = rest.iter().any(|a| a == "--json") || json_progress;
+            let as_json = has_os_flag(rest, "--json") || json_progress;
             let st = prefix::collect_status(&paths);
             if as_json {
                 let s = serde_json::to_string_pretty(&st)
-                    .map_err(|e| ("status".to_string(), e.to_string()))?;
+                    .map_err(|e| CmdError::fail("status", e.to_string()))?;
                 println!("{s}");
             } else {
                 println!("prefix={}", st.prefix);
@@ -76,6 +113,8 @@ fn run() -> Result<(), (String, String)> {
                 println!("shims_up_to_date={}", st.shims_up_to_date);
                 println!("signed_in={}", st.signed_in);
                 println!("ready={}", st.ready);
+                println!("needs_setup={}", st.needs_setup);
+                println!("needs_signin={}", st.needs_signin);
                 println!("version_mismatch={}", st.version_mismatch);
                 println!("mismatch_accepted={}", st.mismatch_accepted);
                 println!("audio_backend={}", st.audio.backend);
@@ -91,11 +130,11 @@ fn run() -> Result<(), (String, String)> {
             Ok(())
         }
         "audio-probe" => {
-            let as_json = rest.iter().any(|a| a == "--json") || json_progress;
+            let as_json = has_os_flag(rest, "--json") || json_progress;
             let report = audio::probe_audio();
             if as_json {
                 let s = serde_json::to_string_pretty(&report)
-                    .map_err(|e| ("audio_probe".to_string(), e.to_string()))?;
+                    .map_err(|e| CmdError::fail("audio_probe", e.to_string()))?;
                 println!("{s}");
             } else {
                 println!("backend={}", report.backend);
@@ -120,7 +159,7 @@ fn run() -> Result<(), (String, String)> {
             Ok(())
         }
         "runtime-env" => {
-            let as_json = rest.iter().any(|a| a == "--json") || json_progress;
+            let as_json = has_os_flag(rest, "--json") || json_progress;
             let cfg = settings::read_settings(&paths);
             let probe = audio::probe_audio();
             let env_switch = env::var("AM_MIX_RATE_SWITCH").ok();
@@ -133,7 +172,7 @@ fn run() -> Result<(), (String, String)> {
             );
             if as_json {
                 let s = serde_json::to_string_pretty(&resolved)
-                    .map_err(|e| ("runtime_env".to_string(), e.to_string()))?;
+                    .map_err(|e| CmdError::fail("runtime_env", e.to_string()))?;
                 println!("{s}");
             } else {
                 let rates_csv = resolved
@@ -151,33 +190,35 @@ fn run() -> Result<(), (String, String)> {
             }
             Ok(())
         }
-        "settings" => run_settings(&paths, rest).map_err(|e| ("settings".to_string(), e)),
+        "settings" => run_settings(&paths, rest).map_err(|e| CmdError::fail("settings", e)),
         "clean-session" => {
             prefix::run_clean_session(&paths, reporter)
-                .map_err(|e| ("clean_session".to_string(), e))?;
+                .map_err(|e| CmdError::fail("clean_session", e))?;
             Ok(())
         }
         "record-startup" => {
-            run_record_startup(&paths, rest).map_err(|e| ("record_startup".to_string(), e))
+            run_record_startup(&paths, rest).map_err(|e| CmdError::fail("record_startup", e))
         }
         "bootstrap" => {
             let mut local_msix: Option<PathBuf> = None;
             let mut allow_untested = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let flag = os_as_str(&rest[i], "bootstrap option")
+                    .map_err(|e| CmdError::fail("args", e))?;
+                match flag {
                     "--msix" => {
                         i += 1;
                         let p = rest
                             .get(i)
-                            .ok_or_else(|| ("args".to_string(), "--msix requires a path".to_string()))?;
+                            .ok_or_else(|| CmdError::fail("args", "--msix requires a path".to_string()))?;
                         local_msix = Some(PathBuf::from(p));
                     }
                     "--allow-untested" => allow_untested = true,
                     "--json-progress" => {}
                     other => {
-                        return Err((
-                            "args".to_string(),
+                        return Err(CmdError::fail(
+                            "args",
                             format!("unknown bootstrap option: {other}"),
                         ));
                     }
@@ -185,33 +226,74 @@ fn run() -> Result<(), (String, String)> {
                 i += 1;
             }
             prefix::run_bootstrap(&paths, local_msix.as_deref(), allow_untested, reporter)
-                .map_err(|e| ("bootstrap".to_string(), e))?;
+                .map_err(|e| CmdError::fail("bootstrap", e))?;
             Ok(())
         }
         "refresh-shims" => {
-            let force = rest.iter().any(|a| a == "--force");
-            prefix::run_refresh_shims(&paths, force, reporter)
-                .map_err(|e| ("refresh_shims".to_string(), e))?;
-            Ok(())
+            let mut force = false;
+            let mut wait_secs_opt: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = os_as_str(&rest[i], "refresh-shims option")
+                    .map_err(|e| CmdError::fail("args", e))?;
+                match flag {
+                    "--force" => force = true,
+                    "--wait" => {
+                        i += 1;
+                        let raw_os = rest.get(i).ok_or_else(|| {
+                            CmdError::fail("args", "--wait requires seconds".to_string())
+                        })?;
+                        let raw = os_as_str(raw_os, "--wait")
+                            .map_err(|e| CmdError::fail("args", e))?;
+                        wait_secs_opt = Some(raw.parse().map_err(|_| {
+                            CmdError::fail("args", format!("invalid --wait value: {raw}"))
+                        })?);
+                    }
+                    "--json-progress" => {}
+                    other => {
+                        return Err(CmdError::fail(
+                            "args",
+                            format!("unknown refresh-shims option: {other}"),
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let wait_secs = wait_secs_opt.unwrap_or(if force { 0 } else { 10 });
+            match prefix::run_refresh_shims(&paths, force, wait_secs, reporter)
+                .map_err(|e| CmdError::fail("refresh_shims", e))?
+            {
+                prefix::RefreshOutcome::Refreshed | prefix::RefreshOutcome::UpToDate => Ok(()),
+                prefix::RefreshOutcome::Busy(msg) => {
+                    Err(CmdError::with_code(2, "refresh_shims", msg))
+                }
+                prefix::RefreshOutcome::NotInitialized(msg) => {
+                    Err(CmdError::with_code(3, "refresh_shims", msg))
+                }
+            }
         }
         "signin" => {
             let mut timeout_secs: u64 = 900;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let flag = os_as_str(&rest[i], "signin option")
+                    .map_err(|e| CmdError::fail("args", e))?;
+                match flag {
                     "--timeout" => {
                         i += 1;
-                        let raw = rest.get(i).ok_or_else(|| {
-                            ("args".to_string(), "--timeout requires seconds".to_string())
+                        let raw_os = rest.get(i).ok_or_else(|| {
+                            CmdError::fail("args", "--timeout requires seconds".to_string())
                         })?;
+                        let raw = os_as_str(raw_os, "--timeout")
+                            .map_err(|e| CmdError::fail("args", e))?;
                         timeout_secs = raw.parse().map_err(|_| {
-                            ("args".to_string(), format!("invalid --timeout value: {raw}"))
+                            CmdError::fail("args", format!("invalid --timeout value: {raw}"))
                         })?;
                     }
                     "--json-progress" => {}
                     other => {
-                        return Err((
-                            "args".to_string(),
+                        return Err(CmdError::fail(
+                            "args",
                             format!("unknown signin option: {other}"),
                         ));
                     }
@@ -219,17 +301,17 @@ fn run() -> Result<(), (String, String)> {
                 i += 1;
             }
             prefix::run_signin(&paths, timeout_secs, reporter)
-                .map_err(|e| ("signin".to_string(), e))?;
+                .map_err(|e| CmdError::fail("signin", e))?;
             Ok(())
         }
         "verify-msix" => {
             let target = rest
                 .first()
-                .ok_or_else(|| ("args".to_string(), "verify-msix requires a file path".to_string()))?;
-            let allow_untested = rest.iter().any(|a| a == "--allow-untested");
+                .ok_or_else(|| CmdError::fail("args", "verify-msix requires a file path".to_string()))?;
+            let allow_untested = has_os_flag(rest, "--allow-untested");
             let versions = paths
                 .load_versions()
-                .map_err(|e| ("verify_msix".to_string(), e))?;
+                .map_err(|e| CmdError::fail("verify_msix", e))?;
             let ms_ca_path = paths.cache_dir.join("certs/MicRooCerAut2011_2011_03_22.crt");
             let ms_root_ca_der = http::fetch_verified_cached(
                 &versions.runtime_deps.apple_music.fe3.root_ca_url,
@@ -238,7 +320,7 @@ fn run() -> Result<(), (String, String)> {
                 "Microsoft Root CA 2011",
                 reporter,
             )
-            .map_err(|e| ("verify_msix".to_string(), e))?;
+            .map_err(|e| CmdError::fail("verify_msix", e))?;
 
             let staged = msix::stage_and_verify_msix(
                 &PathBuf::from(target),
@@ -250,7 +332,7 @@ fn run() -> Result<(), (String, String)> {
                 "verify_msix",
                 reporter,
             )
-            .map_err(|e| ("verify_msix".to_string(), e))?;
+            .map_err(|e| CmdError::fail("verify_msix", e))?;
 
             println!(
                 "{}",
@@ -264,52 +346,75 @@ fn run() -> Result<(), (String, String)> {
             );
             Ok(())
         }
-        "tool" => run_tool(rest).map_err(|e| ("tool".to_string(), e)),
-        other => Err(("args".to_string(), format!("unknown command: {other}"))),
+        "tool" => run_tool(rest).map_err(|e| CmdError::fail("tool", e)),
+        other => Err(CmdError::fail("args", format!("unknown command: {other}"))),
     }
 }
 
-fn run_settings(paths: &AppPaths, args: &[String]) -> Result<(), String> {
-    let as_json = args.iter().any(|a| a == "--json");
-    let sub = args
-        .first()
-        .map(String::as_str)
-        .filter(|s| !s.starts_with('-'))
-        .unwrap_or("get");
-    let rest = if args.first().map(|s| s.as_str()) == Some(sub) && !sub.starts_with('-') {
+fn run_settings(paths: &AppPaths, args: &[OsString]) -> Result<(), String> {
+    let as_json = has_os_flag(args, "--json");
+    let first_str = args.first().and_then(|s| s.to_str());
+    let sub = first_str.filter(|s| !s.starts_with('-')).unwrap_or("get");
+    let rest = if first_str == Some(sub) && !sub.starts_with('-') {
         &args[1..]
     } else {
         args
     };
 
-    let mut cfg = settings::read_settings(paths);
+    let mut cfg = match sub {
+        "set" => settings::read_settings_strict(paths)?,
+        _ => settings::read_settings(paths),
+    };
     match sub {
         "get" => {}
         "set" => {
+            let mut explicit_expected = false;
+            let mut set_accept = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                match os_as_str(&rest[i], "settings option")? {
                     "--dynamic-rate" => {
                         i += 1;
-                        let v = rest
+                        let v_os = rest
                             .get(i)
                             .ok_or_else(|| "--dynamic-rate requires auto|on|off".to_string())?;
+                        let v = os_as_str(v_os, "--dynamic-rate")?;
                         cfg.dynamic_sample_rate = settings::DynamicSampleRateMode::parse(v)?;
                     }
                     "--accept-version" => {
                         i += 1;
-                        let v = rest
+                        let v_os = rest
                             .get(i)
                             .ok_or_else(|| "--accept-version requires a version string".to_string())?;
-                        cfg.accepted_apple_music_version = Some(v.clone());
+                        let v = os_as_str(v_os, "--accept-version")?;
+                        cfg.accepted_apple_music_version = Some(v.to_string());
+                        set_accept = true;
+                    }
+                    "--accept-expected-version" => {
+                        i += 1;
+                        let v_os = rest.get(i).ok_or_else(|| {
+                            "--accept-expected-version requires a version string".to_string()
+                        })?;
+                        let v = os_as_str(v_os, "--accept-expected-version")?;
+                        cfg.accepted_for_expected_version = Some(v.to_string());
+                        explicit_expected = true;
                     }
                     "--clear-accept-version" => {
                         cfg.accepted_apple_music_version = None;
+                        cfg.accepted_for_expected_version = None;
+                        set_accept = false;
+                        explicit_expected = true;
                     }
                     "--json" => {}
                     other => return Err(format!("unknown settings option: {other}")),
                 }
                 i += 1;
+            }
+            if set_accept && !explicit_expected {
+                cfg.accepted_for_expected_version = paths
+                    .load_versions()
+                    .ok()
+                    .map(|v| v.runtime_deps.apple_music.version);
             }
             settings::write_settings(paths, &cfg)?;
         }
@@ -324,12 +429,15 @@ fn run_settings(paths: &AppPaths, args: &[String]) -> Result<(), String> {
         if let Some(ref v) = cfg.accepted_apple_music_version {
             println!("accepted_apple_music_version={v}");
         }
+        if let Some(ref v) = cfg.accepted_for_expected_version {
+            println!("accepted_for_expected_version={v}");
+        }
     }
     Ok(())
 }
 
-fn run_record_startup(paths: &AppPaths, args: &[String]) -> Result<(), String> {
-    if args.iter().any(|a| a == "--clear") {
+fn run_record_startup(paths: &AppPaths, args: &[OsString]) -> Result<(), String> {
+    if has_os_flag(args, "--clear") {
         settings::clear_startup_status(paths);
         return Ok(());
     }
@@ -343,51 +451,54 @@ fn run_record_startup(paths: &AppPaths, args: &[String]) -> Result<(), String> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match os_as_str(&args[i], "record-startup option")? {
             "--state" => {
                 i += 1;
-                state = args
+                let v = args
                     .get(i)
-                    .ok_or_else(|| "--state requires a value".to_string())?
-                    .clone();
+                    .ok_or_else(|| "--state requires a value".to_string())?;
+                state = v.to_string_lossy().into_owned();
             }
             "--attempt" => {
                 i += 1;
-                attempt = args
+                let raw = args
                     .get(i)
-                    .ok_or_else(|| "--attempt requires a number".to_string())?
+                    .ok_or_else(|| "--attempt requires a number".to_string())?;
+                attempt = os_as_str(raw, "--attempt")?
                     .parse()
                     .map_err(|_| "invalid --attempt".to_string())?;
             }
             "--max-attempts" => {
                 i += 1;
-                max_attempts = args
+                let raw = args
                     .get(i)
-                    .ok_or_else(|| "--max-attempts requires a number".to_string())?
+                    .ok_or_else(|| "--max-attempts requires a number".to_string())?;
+                max_attempts = os_as_str(raw, "--max-attempts")?
                     .parse()
                     .map_err(|_| "invalid --max-attempts".to_string())?;
             }
             "--exit-code" => {
                 i += 1;
-                exit_code = args
+                let raw = args
                     .get(i)
-                    .ok_or_else(|| "--exit-code requires an integer".to_string())?
+                    .ok_or_else(|| "--exit-code requires an integer".to_string())?;
+                exit_code = os_as_str(raw, "--exit-code")?
                     .parse()
                     .map_err(|_| "invalid --exit-code".to_string())?;
             }
             "--reason" => {
                 i += 1;
-                reason = args
+                let v = args
                     .get(i)
-                    .ok_or_else(|| "--reason requires a value".to_string())?
-                    .clone();
+                    .ok_or_else(|| "--reason requires a value".to_string())?;
+                reason = v.to_string_lossy().into_owned();
             }
             "--detail" => {
                 i += 1;
-                detail = args
+                let v = args
                     .get(i)
-                    .ok_or_else(|| "--detail requires a value".to_string())?
-                    .clone();
+                    .ok_or_else(|| "--detail requires a value".to_string())?;
+                detail = v.to_string_lossy().into_owned();
             }
             "--log" => {
                 i += 1;
@@ -413,31 +524,30 @@ fn run_record_startup(paths: &AppPaths, args: &[String]) -> Result<(), String> {
     )
 }
 
-fn run_tool(args: &[String]) -> Result<(), String> {
-    let sub = args
+fn run_tool(args: &[OsString]) -> Result<(), String> {
+    let sub_os = args
         .first()
-        .map(String::as_str)
         .ok_or_else(|| "tool requires a subcommand".to_string())?;
+    let sub = os_as_str(sub_os, "tool subcommand")?;
     match sub {
         "installapp" => {
             if args.len() != 3 {
                 return Err("usage: aio-setup tool installapp <stage> <out>".to_string());
             }
-            let n = msix::install_app(&PathBuf::from(&args[1]), &PathBuf::from(&args[2]))?;
-            eprintln!("{}: {n} files", args[2]);
+            let out_p = PathBuf::from(&args[2]);
+            let n = msix::install_app(&PathBuf::from(&args[1]), &out_p)?;
+            eprintln!("{}: {n} files", out_p.display());
             Ok(())
         }
         "addimport" => {
             if args.len() != 5 {
                 return Err("usage: aio-setup tool addimport <in.exe> <out.exe> <dll> <func>".to_string());
             }
-            let n = pe::add_import(
-                &PathBuf::from(&args[1]),
-                &PathBuf::from(&args[2]),
-                &args[3],
-                &args[4],
-            )?;
-            eprintln!("{}: added {}!{} ({n} existing imports)", args[2], args[3], args[4]);
+            let out_p = PathBuf::from(&args[2]);
+            let dll = os_as_str(&args[3], "dll")?;
+            let func = os_as_str(&args[4], "func")?;
+            let n = pe::add_import(&PathBuf::from(&args[1]), &out_p, dll, func)?;
+            eprintln!("{}: added {dll}!{func} ({n} existing imports)", out_p.display());
             Ok(())
         }
         "codehash" => {
@@ -452,16 +562,13 @@ fn run_tool(args: &[String]) -> Result<(), String> {
             if args.len() != 3 && args.len() != 4 {
                 return Err("usage: aio-setup tool genagentreg <AppxManifest.xml> <out.reg> [win_appdir]".to_string());
             }
-            let appdir = args
-                .get(3)
-                .map(String::as_str)
-                .unwrap_or(r"C:\Program Files\AppleMusic");
-            let (s, p) = msix::generate_agent_reg(
-                &PathBuf::from(&args[1]),
-                &PathBuf::from(&args[2]),
-                appdir,
-            )?;
-            eprintln!("genagentreg: {s} class(es), {p} interface(s) -> {}", args[2]);
+            let out_p = PathBuf::from(&args[2]);
+            let appdir = match args.get(3) {
+                Some(a) => os_as_str(a, "win_appdir")?,
+                None => r"C:\Program Files\AppleMusic",
+            };
+            let (s, p) = msix::generate_agent_reg(&PathBuf::from(&args[1]), &out_p, appdir)?;
+            eprintln!("genagentreg: {s} class(es), {p} interface(s) -> {}", out_p.display());
             Ok(())
         }
         "patch-ndr" => {
@@ -477,9 +584,11 @@ fn run_tool(args: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let ca = std::fs::read(&args[3])
-                .map_err(|e| format!("cannot read {}: {e}", args[3]))?;
-            let msg = authenticode::verify_unpacked_msix(&PathBuf::from(&args[1]), &args[2], &ca)?;
+            let pub_dn = os_as_str(&args[2], "publisher")?;
+            let ca_path = PathBuf::from(&args[3]);
+            let ca = std::fs::read(&ca_path)
+                .map_err(|e| format!("cannot read {}: {e}", ca_path.display()))?;
+            let msg = authenticode::verify_unpacked_msix(&PathBuf::from(&args[1]), pub_dn, &ca)?;
             println!("{msg}");
             Ok(())
         }
@@ -497,13 +606,14 @@ fn run_tool(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let json_progress = env::args().any(|a| a == "--json-progress");
+    config::install_signal_handlers();
+    let json_progress = env::args_os().any(|a| a.to_str() == Some("--json-progress"));
     let reporter = Reporter::new(json_progress);
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err((stage, msg)) => {
-            reporter.error(&stage, &msg);
-            ExitCode::FAILURE
+        Err(err) => {
+            reporter.error(&err.stage, &err.msg);
+            ExitCode::from(err.code)
         }
     }
 }
@@ -538,7 +648,16 @@ mod tests {
         };
         let v = paths.load_versions().expect("embedded versions.json must parse");
         assert_eq!(v.runtime_deps.apple_music.store_product_id, "9PFHDD62MXS1");
+        assert_eq!(v.runtime_deps.apple_music.identity_name, "AppleInc.AppleMusicWin");
+        assert_eq!(
+            v.runtime_deps.apple_music.publisher,
+            "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75"
+        );
         assert_eq!(v.runtime_deps.apple_music.sha256.len(), 64);
+        assert_eq!(
+            v.runtime_deps.apple_music.fe3.bundle_sha256.as_deref().map(str::len),
+            Some(64)
+        );
         assert_eq!(v.runtime_deps.apple_root_ca.sha256.len(), 64);
         assert_eq!(v.runtime_deps.vcrun2022.sha256.len(), 64);
     }
@@ -641,6 +760,7 @@ update: id:0 key:'clock.force-rate' value:'48000' type:''
             schema_version: 1,
             dynamic_sample_rate: settings::DynamicSampleRateMode::Off,
             accepted_apple_music_version: Some("1.1792.39941.0".into()),
+            accepted_for_expected_version: Some("1.1792.39942.0".into()),
         };
         settings::write_settings(&paths, &custom).unwrap();
         assert_eq!(settings::read_settings(&paths), custom);

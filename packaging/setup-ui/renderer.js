@@ -362,7 +362,10 @@
   $("btn-mismatch-keep").addEventListener("click", async () => {
     const installed = lastStatus?.apple_music_version;
     if (installed) {
-      const res = await window.aioSetup.saveSettings({ acceptVersion: installed });
+      const res = await window.aioSetup.saveSettings({
+        acceptVersion: installed,
+        acceptExpectedVersion: lastStatus?.expected_apple_music_version || "",
+      });
       if (!res.ok) {
         $("mismatch-error").textContent = res.error || "Could not save preference.";
         $("mismatch-error").classList.remove("hidden");

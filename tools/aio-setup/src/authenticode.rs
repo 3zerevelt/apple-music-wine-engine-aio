@@ -6,11 +6,19 @@
 //! 2. `SignerInfo` signature over DER-encoded `authenticatedAttributes` (re-tagged as SET `0x31`)
 //!    and `messageDigest` matching the digest of `SpcIndirectDataContent` inner octets.
 //! 3. Full X.509 certificate chain from signer leaf cert to the SHA-256-pinned
-//!    `Microsoft Root Certificate Authority 2011` (RSA PKCS#1 v1.5 / ECDSA P-256 & P-384).
-//! 4. Leaf certificate Subject matching `AppxManifest.xml`'s `Publisher` attribute.
+//!    `Microsoft Root Certificate Authority 2011` (RSA PKCS#1 v1.5 / ECDSA P-256 & P-384),
+//!    enforcing RFC 5280 CA constraints (`BasicConstraints` `cA=true` + `pathLenConstraint`),
+//!    `KeyUsage` (`keyCertSign` on CAs, `digitalSignature` on leaf when present), and
+//!    `ExtendedKeyUsage` (`id-kp-codeSigning` on leaf, compatible EKU on intermediates).
+//!    Wall-clock `notAfter` expiry is intentionally not enforced here because `versions.json`
+//!    pins historical Microsoft Store releases whose signing certificates expire over time
+//!    while the Authenticode signature remains valid via timestamping; structural validity
+//!    ordering (`notBefore <= notAfter`) is still checked on every certificate.
+//! 4. Leaf certificate Subject matching the required non-empty pinned `expected_publisher`.
 //! 5. AppX SIP `APPX` digest blob (`AXCT`, `AXBM`, `AXCI`) matching SHA-256 of
 //!    `[Content_Types].xml`, `AppxBlockMap.xml`, and `AppxMetadata/CodeIntegrity.cat`.
-//! 6. Every file listed in `AppxBlockMap.xml` matching its 64 KiB block SHA-256 hashes.
+//! 6. Every file listed in `AppxBlockMap.xml` matching its 64 KiB block SHA-256 hashes,
+//!    and no extra/unsigned files or symlinks present anywhere in the staged directory.
 
 use base64::Engine;
 use der::{Decode, Encode};
@@ -19,10 +27,11 @@ use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
 use rsa::RsaPublicKey;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
 use x509_cert::Certificate;
 
 const OID_PKCS7_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
@@ -39,6 +48,9 @@ const OID_SHA384_WITH_RSA: &str = "1.2.840.113549.1.1.12";
 const OID_SHA512_WITH_RSA: &str = "1.2.840.113549.1.1.13";
 const OID_ECDSA_WITH_SHA256: &str = "1.2.840.10045.4.3.2";
 const OID_ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+
+const OID_KP_CODE_SIGNING: &str = "1.3.6.1.5.5.7.3.3";
+const OID_ANY_EXTENDED_KEY_USAGE: &str = "2.5.29.37.0";
 
 #[derive(Clone, Copy)]
 struct Tlv<'a> {
@@ -207,9 +219,137 @@ fn verify_signature_with_cert(
     }
 }
 
+fn check_cert_validity_order(cert: &Certificate, role: &str) -> Result<(), String> {
+    let nb = cert.tbs_certificate.validity.not_before.to_unix_duration();
+    let na = cert.tbs_certificate.validity.not_after.to_unix_duration();
+    if nb > na {
+        return Err(format!(
+            "{role} certificate has inverted validity period (notBefore > notAfter)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_leaf_cert(leaf: &Certificate) -> Result<(), String> {
+    check_cert_validity_order(leaf, "signer leaf")?;
+
+    if let Some((_, bc)) = leaf
+        .tbs_certificate
+        .get::<BasicConstraints>()
+        .map_err(|e| format!("invalid BasicConstraints on signer leaf cert: {e}"))?
+    {
+        if bc.ca {
+            return Err("signer leaf certificate must not have BasicConstraints cA=true".to_string());
+        }
+    }
+
+    if let Some((_, ku)) = leaf
+        .tbs_certificate
+        .get::<KeyUsage>()
+        .map_err(|e| format!("invalid KeyUsage on signer leaf cert: {e}"))?
+    {
+        if !ku.digital_signature() {
+            return Err("signer leaf certificate KeyUsage missing digitalSignature".to_string());
+        }
+    }
+
+    let eku = leaf
+        .tbs_certificate
+        .get::<ExtendedKeyUsage>()
+        .map_err(|e| format!("invalid ExtendedKeyUsage on signer leaf cert: {e}"))?
+        .map(|(_, ext)| ext)
+        .ok_or_else(|| {
+            "signer leaf certificate missing ExtendedKeyUsage (codeSigning required)".to_string()
+        })?;
+    let has_code_signing = eku
+        .0
+        .iter()
+        .any(|oid| oid.to_string() == OID_KP_CODE_SIGNING);
+    if !has_code_signing {
+        return Err(
+            "signer leaf certificate ExtendedKeyUsage does not include id-kp-codeSigning"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_intermediate_ca(ca: &Certificate, intermediates_below: usize) -> Result<(), String> {
+    check_cert_validity_order(ca, "intermediate CA")?;
+
+    let bc = ca
+        .tbs_certificate
+        .get::<BasicConstraints>()
+        .map_err(|e| format!("invalid BasicConstraints on issuer {}: {e}", ca.tbs_certificate.subject))?
+        .map(|(_, ext)| ext)
+        .ok_or_else(|| {
+            format!(
+                "issuer {} missing BasicConstraints extension (CA:TRUE required)",
+                ca.tbs_certificate.subject
+            )
+        })?;
+    if !bc.ca {
+        return Err(format!(
+            "issuer {} is not a CA certificate (BasicConstraints cA=false)",
+            ca.tbs_certificate.subject
+        ));
+    }
+    if let Some(max_path_len) = bc.path_len_constraint {
+        if intermediates_below > usize::from(max_path_len) {
+            return Err(format!(
+                "issuer {} pathLenConstraint ({max_path_len}) exceeded by {intermediates_below} intermediate CA(s)",
+                ca.tbs_certificate.subject
+            ));
+        }
+    }
+
+    let ku = ca
+        .tbs_certificate
+        .get::<KeyUsage>()
+        .map_err(|e| format!("invalid KeyUsage on issuer {}: {e}", ca.tbs_certificate.subject))?
+        .map(|(_, ext)| ext)
+        .ok_or_else(|| {
+            format!(
+                "issuer {} missing KeyUsage extension (keyCertSign required)",
+                ca.tbs_certificate.subject
+            )
+        })?;
+    if !ku.key_cert_sign() {
+        return Err(format!(
+            "issuer {} KeyUsage missing keyCertSign",
+            ca.tbs_certificate.subject
+        ));
+    }
+
+    if let Some((_, eku)) = ca
+        .tbs_certificate
+        .get::<ExtendedKeyUsage>()
+        .map_err(|e| format!("invalid ExtendedKeyUsage on issuer {}: {e}", ca.tbs_certificate.subject))?
+    {
+        let allows_code_signing = eku.0.iter().any(|oid| {
+            let s = oid.to_string();
+            s == OID_KP_CODE_SIGNING || s == OID_ANY_EXTENDED_KEY_USAGE
+        });
+        if !allows_code_signing {
+            return Err(format!(
+                "issuer {} ExtendedKeyUsage does not permit codeSigning",
+                ca.tbs_certificate.subject
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn verify_cert_issued_by(child: &Certificate, issuer: &Certificate) -> Result<(), String> {
     if child.tbs_certificate.issuer != issuer.tbs_certificate.subject {
         return Err("certificate issuer DN does not match parent subject DN".to_string());
+    }
+    if child.tbs_certificate.signature != child.signature_algorithm {
+        return Err(
+            "certificate tbsCertificate.signature algorithm differs from outer signatureAlgorithm"
+                .to_string(),
+        );
     }
     let tbs_der = child
         .tbs_certificate
@@ -223,34 +363,92 @@ fn verify_cert_issued_by(child: &Certificate, issuer: &Certificate) -> Result<()
     verify_signature_with_cert(issuer, &sig_oid, None, &tbs_der, sig_bytes)
 }
 
+fn cert_identity_key(cert: &Certificate) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let subj = cert
+        .tbs_certificate
+        .subject
+        .to_der()
+        .map_err(|e| format!("failed to encode cert subject: {e}"))?;
+    let ser = cert
+        .tbs_certificate
+        .serial_number
+        .to_der()
+        .map_err(|e| format!("failed to encode cert serial: {e}"))?;
+    Ok((subj, ser))
+}
+
+fn verify_chain_recursive(
+    current: &Certificate,
+    pool: &[Certificate],
+    pinned_root: &Certificate,
+    intermediates_below: usize,
+    visited: &mut HashSet<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), String> {
+    const MAX_INTERMEDIATES: usize = 8;
+    if intermediates_below > MAX_INTERMEDIATES {
+        return Err("certificate chain exceeded maximum depth (8)".to_string());
+    }
+
+    if current.tbs_certificate.issuer == pinned_root.tbs_certificate.subject {
+        if let Ok(Some((_, bc))) = pinned_root.tbs_certificate.get::<BasicConstraints>() {
+            if let Some(max_len) = bc.path_len_constraint {
+                if intermediates_below > usize::from(max_len) {
+                    return Err(format!(
+                        "pinned root pathLenConstraint ({max_len}) exceeded by {intermediates_below} intermediate CA(s)"
+                    ));
+                }
+            }
+        }
+        verify_cert_issued_by(current, pinned_root)?;
+        return Ok(());
+    }
+
+    let mut last_err: Option<String> = None;
+    for cand in pool {
+        if cand.tbs_certificate.subject != current.tbs_certificate.issuer {
+            continue;
+        }
+        let Ok(key) = cert_identity_key(cand) else {
+            continue;
+        };
+        if visited.contains(&key) {
+            continue;
+        }
+        if let Err(e) = validate_intermediate_ca(cand, intermediates_below) {
+            last_err = Some(e);
+            continue;
+        }
+        if let Err(e) = verify_cert_issued_by(current, cand) {
+            last_err = Some(e);
+            continue;
+        }
+        visited.insert(key.clone());
+        match verify_chain_recursive(cand, pool, pinned_root, intermediates_below + 1, visited) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                visited.remove(&key);
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        format!(
+            "certificate chain broken: missing valid CA issuer {}",
+            current.tbs_certificate.issuer
+        )
+    }))
+}
+
 fn verify_cert_chain_to_root(
     leaf: &Certificate,
     pool: &[Certificate],
     pinned_root: &Certificate,
 ) -> Result<(), String> {
-    // Also verify the pinned root is self-consistent.
-    let mut current = leaf;
-    for _depth in 0..8 {
-        if current.tbs_certificate.issuer == pinned_root.tbs_certificate.subject {
-            verify_cert_issued_by(current, pinned_root)?;
-            return Ok(());
-        }
-        let next = pool
-            .iter()
-            .find(|cand| {
-                cand.tbs_certificate.subject == current.tbs_certificate.issuer
-                    && cand.tbs_certificate.serial_number != current.tbs_certificate.serial_number
-            })
-            .ok_or_else(|| {
-                format!(
-                    "certificate chain broken: missing issuer {}",
-                    current.tbs_certificate.issuer
-                )
-            })?;
-        verify_cert_issued_by(current, next)?;
-        current = next;
-    }
-    Err("certificate chain exceeded maximum depth (8)".to_string())
+    validate_leaf_cert(leaf)?;
+    let mut visited = HashSet::new();
+    visited.insert(cert_identity_key(leaf)?);
+    verify_chain_recursive(leaf, pool, pinned_root, 0, &mut visited)
 }
 
 fn parse_appx_digests(blob: &[u8]) -> Result<HashMap<[u8; 4], [u8; 32]>, String> {
@@ -288,28 +486,111 @@ fn percent_encode_component(s: &str) -> String {
     out
 }
 
-fn resolve_blockmap_path(stage_dir: &Path, win_rel: &str) -> Option<std::path::PathBuf> {
+fn sanitize_rel_path(win_rel: &str) -> Option<PathBuf> {
     let normalized = win_rel.replace('\\', "/");
-    let direct = stage_dir.join(&normalized);
-    if direct.is_file() {
-        return Some(direct);
+    let p = Path::new(&normalized);
+    if p.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(c) => {
+                let s = c.to_string_lossy();
+                if s.is_empty() || s.contains('\0') {
+                    return None;
+                }
+                clean.push(c);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    Some(clean)
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn resolve_blockmap_path(stage_dir: &Path, win_rel: &str) -> Option<(PathBuf, PathBuf)> {
+    let clean = sanitize_rel_path(win_rel)?;
+    let direct = stage_dir.join(&clean);
+    if is_regular_non_symlink(&direct) {
+        return Some((direct, clean));
     }
     // MSIX zip entries often keep spaces/plus percent-encoded while AppxBlockMap.xml uses decoded names.
-    let encoded: std::path::PathBuf = normalized
+    let normalized = clean.to_string_lossy();
+    let encoded: PathBuf = normalized
         .split('/')
         .map(percent_encode_component)
         .collect();
-    let cand = stage_dir.join(encoded);
-    if cand.is_file() {
-        return Some(cand);
+    let cand = stage_dir.join(&encoded);
+    if is_regular_non_symlink(&cand) {
+        return Some((cand, encoded));
     }
     // Fallback: match case-sensitively with `%20` / `%2B` etc. by checking percent-encoded spaces only.
-    let space_enc = normalized.replace(' ', "%20").replace('+', "%2B");
-    let cand2 = stage_dir.join(space_enc);
-    if cand2.is_file() {
-        return Some(cand2);
+    let space_enc = PathBuf::from(normalized.replace(' ', "%20").replace('+', "%2B"));
+    let cand2 = stage_dir.join(&space_enc);
+    if is_regular_non_symlink(&cand2) {
+        return Some((cand2, space_enc));
     }
     None
+}
+
+fn is_appx_footprint_file(rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "[Content_Types].xml"
+            | "AppxBlockMap.xml"
+            | "AppxSignature.p7x"
+            | "AppxMetadata/CodeIntegrity.cat"
+    )
+}
+
+fn verify_no_extra_staged_files(
+    stage_dir: &Path,
+    dir: &Path,
+    verified_rel: &HashSet<PathBuf>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(stage_dir)
+            .map_err(|e| format!("strip_prefix error on {}: {e}", path.display()))?
+            .to_path_buf();
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "unexpected symlink in staged MSIX directory: {}",
+                rel.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            verify_no_extra_staged_files(stage_dir, &path, verified_rel)?;
+        } else if meta.file_type().is_file() {
+            if !verified_rel.contains(&rel) && !is_appx_footprint_file(&rel) {
+                return Err(format!(
+                    "unsigned extra file in MSIX package not covered by AppxBlockMap.xml: {}",
+                    rel.display()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "unexpected special file in staged MSIX directory: {}",
+                rel.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Cryptographically verify an unpacked MSIX stage directory against `AppxSignature.p7x`,
@@ -499,13 +780,15 @@ pub fn verify_unpacked_msix(
     // Verify full certificate chain to our SHA-256-pinned Microsoft Root CA 2011.
     verify_cert_chain_to_root(leaf, &certs, &pinned_root)?;
 
-    // Check signer Subject matches AppxManifest.xml Publisher.
+    // Check signer Subject matches required pinned expected_publisher.
+    let expected_pub = expected_publisher.trim();
+    if expected_pub.is_empty() {
+        return Err("AppxSignature.p7x: expected publisher must not be empty".to_string());
+    }
     let leaf_subject = leaf.tbs_certificate.subject.to_string();
-    if !expected_publisher.is_empty()
-        && !leaf_subject.eq_ignore_ascii_case(expected_publisher.trim())
-    {
+    if !leaf_subject.eq_ignore_ascii_case(expected_pub) {
         return Err(format!(
-            "AppxSignature.p7x publisher mismatch: cert subject '{leaf_subject}' != manifest Publisher '{expected_publisher}'"
+            "AppxSignature.p7x publisher mismatch: cert subject '{leaf_subject}' != expected publisher '{expected_pub}'"
         ));
     }
 
@@ -540,6 +823,7 @@ pub fn verify_unpacked_msix(
     let doc = roxmltree::Document::parse(&blockmap_xml)
         .map_err(|e| format!("invalid AppxBlockMap.xml: {e}"))?;
     let mut verified_files = 0usize;
+    let mut verified_rel: HashSet<PathBuf> = HashSet::new();
     let mut buf = vec![0u8; 64 * 1024];
     for file_node in doc
         .descendants()
@@ -550,7 +834,7 @@ pub fn verify_unpacked_msix(
             .attribute("Size")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| format!("AppxBlockMap.xml File '{name}' missing valid Size"))?;
-        let path = resolve_blockmap_path(stage_dir, name)
+        let (path, rel_path) = resolve_blockmap_path(stage_dir, name)
             .ok_or_else(|| format!("AppxBlockMap.xml file missing on disk: {name}"))?;
         let mut f = fs::File::open(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -590,10 +874,715 @@ pub fn verify_unpacked_msix(
                 "AppxBlockMap.xml did not cover all bytes of {name} ({remaining} remaining)"
             ));
         }
+        verified_rel.insert(rel_path);
         verified_files += 1;
     }
+
+    // Reject any extra/unsigned files or symlinks present in stage_dir outside AppxBlockMap.xml
+    // and the 4 AppX footprint files.
+    verify_no_extra_staged_files(stage_dir, stage_dir, &verified_rel)?;
 
     Ok(format!(
         "Authenticode OK ({leaf_subject} -> Microsoft Root CA 2011; {verified_files} block-verified files)"
     ))
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::*;
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{DerSignature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+    use std::io::Write;
+    use x509_cert::ext::pkix::KeyUsages;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xff {
+            vec![0x81, len as u8]
+        } else if len <= 0xffff {
+            vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+        } else {
+            vec![
+                0x83,
+                ((len >> 16) & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        }
+    }
+
+    pub(crate) fn tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + val.len());
+        out.push(tag);
+        out.extend_from_slice(&der_len(val.len()));
+        out.extend_from_slice(val);
+        out
+    }
+
+    pub(crate) fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        tlv(0x30, &body)
+    }
+
+    pub(crate) fn set(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        tlv(0x31, &body)
+    }
+
+    pub(crate) fn encode_oid(oid_str: &str) -> Vec<u8> {
+        let nums: Vec<u64> = oid_str.split('.').map(|p| p.parse().unwrap()).collect();
+        let mut body = vec![(nums[0] * 40 + nums[1]) as u8];
+        for &arc in &nums[2..] {
+            if arc == 0 {
+                body.push(0);
+                continue;
+            }
+            let mut tmp = Vec::new();
+            let mut v = arc;
+            while v > 0 {
+                tmp.push((v & 0x7f) as u8);
+                v >>= 7;
+            }
+            tmp.reverse();
+            for (i, b) in tmp.iter().enumerate() {
+                if i + 1 < tmp.len() {
+                    body.push(b | 0x80);
+                } else {
+                    body.push(*b);
+                }
+            }
+        }
+        tlv(0x06, &body)
+    }
+
+    pub(crate) fn encode_int(val: u64) -> Vec<u8> {
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut slice = bytes[first_nz..].to_vec();
+        if slice[0] & 0x80 != 0 {
+            slice.insert(0, 0);
+        }
+        tlv(0x02, &slice)
+    }
+
+    fn bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + bytes.len());
+        body.push(0u8);
+        body.extend_from_slice(bytes);
+        tlv(0x03, &body)
+    }
+
+    fn cn_name(cn: &str) -> Vec<u8> {
+        let atv = seq(&[encode_oid("2.5.4.3"), tlv(0x0c, cn.as_bytes())]);
+        let rdn = set(&[atv]);
+        seq(&[rdn])
+    }
+
+    fn alg_id(oid: &str) -> Vec<u8> {
+        seq(&[encode_oid(oid)])
+    }
+
+    fn ext_der(oid: &str, critical: bool, value_der: &[u8]) -> Vec<u8> {
+        let mut parts = vec![encode_oid(oid)];
+        if critical {
+            parts.push(tlv(0x01, &[0xff]));
+        }
+        parts.push(tlv(0x04, value_der));
+        seq(&parts)
+    }
+
+    pub(crate) struct CertOpts<'a> {
+        pub serial: u64,
+        pub subject_cn: &'a str,
+        pub issuer_cn: &'a str,
+        pub not_before: &'a str,
+        pub not_after: &'a str,
+        pub basic_constraints: Option<(bool, Option<u8>)>,
+        pub key_usages: Option<Vec<KeyUsages>>,
+        pub eku_oids: Option<&'a [&'a str]>,
+    }
+
+    pub(crate) fn key_from_byte(seed: u8) -> SigningKey {
+        let mut bytes = [0u8; 32];
+        bytes[31] = seed.max(1);
+        bytes[0] = seed.wrapping_mul(37).max(1);
+        SigningKey::from_bytes((&bytes).into()).unwrap()
+    }
+
+    pub(crate) fn make_cert(
+        opts: &CertOpts<'_>,
+        subject_key: &SigningKey,
+        issuer_key: &SigningKey,
+    ) -> Vec<u8> {
+        let version = tlv(0xA0, &encode_int(2)); // v3
+        let serial = encode_int(opts.serial);
+        let sig_alg = alg_id(OID_ECDSA_WITH_SHA256);
+        let issuer = cn_name(opts.issuer_cn);
+        let validity = seq(&[
+            tlv(0x17, opts.not_before.as_bytes()),
+            tlv(0x17, opts.not_after.as_bytes()),
+        ]);
+        let subject = cn_name(opts.subject_cn);
+        let spki = subject_key
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+
+        let mut exts = Vec::new();
+        if let Some((ca, path_len)) = opts.basic_constraints {
+            let bc = BasicConstraints {
+                ca,
+                path_len_constraint: path_len,
+            };
+            exts.push(ext_der("2.5.29.19", true, &bc.to_der().unwrap()));
+        }
+        if let Some(ref usages) = opts.key_usages {
+            let mut flags = der::flagset::FlagSet::default();
+            for &u in usages {
+                flags |= u;
+            }
+            let ku = KeyUsage(flags);
+            exts.push(ext_der("2.5.29.15", true, &ku.to_der().unwrap()));
+        }
+        if let Some(oids) = opts.eku_oids {
+            let oid_tlvs: Vec<Vec<u8>> = oids.iter().map(|o| encode_oid(o)).collect();
+            exts.push(ext_der("2.5.29.37", false, &seq(&oid_tlvs)));
+        }
+
+        let mut tbs_parts = vec![version, serial, sig_alg.clone(), issuer, validity, subject, spki];
+        if !exts.is_empty() {
+            tbs_parts.push(tlv(0xA3, &seq(&exts)));
+        }
+        let tbs = seq(&tbs_parts);
+        let sig: DerSignature = issuer_key.sign(&tbs);
+        seq(&[tbs, sig_alg, bit_string(sig.as_bytes())])
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct TestPki {
+        pub root_key: SigningKey,
+        pub root_der: Vec<u8>,
+        pub ica_key: SigningKey,
+        pub ica_der: Vec<u8>,
+        pub leaf_key: SigningKey,
+        pub leaf_der: Vec<u8>,
+    }
+
+    pub(crate) fn make_valid_pki(leaf_cn: &str) -> TestPki {
+        let root_key = key_from_byte(1);
+        let ica_key = key_from_byte(2);
+        let leaf_key = key_from_byte(3);
+        let root_der = make_cert(
+            &CertOpts {
+                serial: 1,
+                subject_cn: "Test Root CA",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "400101000000Z",
+                basic_constraints: Some((true, None)),
+                key_usages: Some(vec![KeyUsages::KeyCertSign, KeyUsages::CRLSign]),
+                eku_oids: None,
+            },
+            &root_key,
+            &root_key,
+        );
+        let ica_der = make_cert(
+            &CertOpts {
+                serial: 2,
+                subject_cn: "Test Store PCA",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "350101000000Z",
+                basic_constraints: Some((true, Some(0))),
+                key_usages: Some(vec![KeyUsages::KeyCertSign, KeyUsages::DigitalSignature]),
+                eku_oids: Some(&[OID_KP_CODE_SIGNING]),
+            },
+            &ica_key,
+            &root_key,
+        );
+        let leaf_der = make_cert(
+            &CertOpts {
+                serial: 3,
+                subject_cn: leaf_cn,
+                issuer_cn: "Test Store PCA",
+                not_before: "240101000000Z",
+                not_after: "280101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&[OID_KP_CODE_SIGNING]),
+            },
+            &leaf_key,
+            &ica_key,
+        );
+        TestPki {
+            root_key,
+            root_der,
+            ica_key,
+            ica_der,
+            leaf_key,
+            leaf_der,
+        }
+    }
+
+    pub(crate) fn build_p7x(
+        digests: &[([u8; 4], [u8; 32])],
+        leaf_der: &[u8],
+        leaf_key: &SigningKey,
+        extra_certs: &[&[u8]],
+    ) -> Vec<u8> {
+        let leaf_cert = Certificate::from_der(leaf_der).unwrap();
+        let si_issuer = leaf_cert.tbs_certificate.issuer.to_der().unwrap();
+        let si_serial = leaf_cert.tbs_certificate.serial_number.to_der().unwrap();
+
+        let mut appx_blob = Vec::from(&b"APPX"[..]);
+        for (tag, d) in digests {
+            appx_blob.extend_from_slice(tag);
+            appx_blob.extend_from_slice(d);
+        }
+        let spc_attr = seq(&[encode_oid("1.3.6.1.4.1.311.2.1.15")]);
+        let digest_info = seq(&[alg_id(OID_SHA256), tlv(0x04, &appx_blob)]);
+        let spc_seq = seq(&[spc_attr, digest_info]);
+        let (_, _) = read_tlv(&spc_seq).unwrap();
+        let (spc_tlv, _) = read_tlv(&spc_seq).unwrap();
+        let spc_digest = Sha256::digest(spc_tlv.value);
+
+        let encap_ci = seq(&[encode_oid(OID_SPC_INDIRECT_DATA), tlv(0xA0, &spc_seq)]);
+
+        let msg_digest_attr = seq(&[
+            encode_oid(OID_MESSAGE_DIGEST),
+            set(&[tlv(0x04, &spc_digest)]),
+        ]);
+        let signed_attrs_set = set(&[msg_digest_attr.clone()]);
+        let sig: DerSignature = leaf_key.sign(&signed_attrs_set);
+        let auth_attrs_a0 = tlv(0xA0, &msg_digest_attr);
+
+        let signer_info = seq(&[
+            encode_int(1),
+            seq(&[si_issuer, si_serial]),
+            alg_id(OID_SHA256),
+            auth_attrs_a0,
+            alg_id(OID_ECDSA_WITH_SHA256),
+            tlv(0x04, sig.as_bytes()),
+        ]);
+
+        let mut cert_bag = Vec::new();
+        cert_bag.extend_from_slice(leaf_der);
+        for c in extra_certs {
+            cert_bag.extend_from_slice(c);
+        }
+
+        let signed_data = seq(&[
+            encode_int(1),
+            set(&[alg_id(OID_SHA256)]),
+            encap_ci,
+            tlv(0xA0, &cert_bag),
+            set(&[signer_info]),
+        ]);
+        let content_info = seq(&[encode_oid(OID_PKCS7_SIGNED_DATA), tlv(0xA0, &signed_data)]);
+
+        let mut p7x = Vec::from(&b"PKCX"[..]);
+        p7x.extend_from_slice(&content_info);
+        p7x
+    }
+
+    pub(crate) fn build_signed_stage_dir(
+        stage_dir: &Path,
+        version: &str,
+        identity_name: &str,
+        publisher: &str,
+        leaf_der: &[u8],
+        leaf_key: &SigningKey,
+        extra_certs: &[&[u8]],
+        signed_files: &[(&str, &[u8])],
+    ) {
+        fs::create_dir_all(stage_dir.join("AppxMetadata")).unwrap();
+        let manifest = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="{identity_name}" Publisher="{publisher}" Version="{version}" ProcessorArchitecture="x64" />
+</Package>"#
+        );
+        let content_types = b"<Types/>";
+        let code_integrity = b"synthetic-cat";
+
+        let mut all_signed: Vec<(&str, Vec<u8>)> = vec![("AppxManifest.xml", manifest.into_bytes())];
+        for (name, data) in signed_files {
+            all_signed.push((name, data.to_vec()));
+        }
+
+        let mut bm = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">"#,
+        );
+        for (name, data) in &all_signed {
+            let p = stage_dir.join(name);
+            if let Some(par) = p.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(&p, data).unwrap();
+            bm.push_str(&format!(r#"<File Name="{name}" Size="{}">"#, data.len()));
+            for chunk in data.chunks(64 * 1024) {
+                let h = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(chunk));
+                bm.push_str(&format!(r#"<Block Hash="{h}"/>"#));
+            }
+            bm.push_str("</File>");
+        }
+        bm.push_str("</BlockMap>");
+
+        fs::write(stage_dir.join("[Content_Types].xml"), content_types).unwrap();
+        fs::write(stage_dir.join("AppxBlockMap.xml"), bm.as_bytes()).unwrap();
+        fs::write(stage_dir.join("AppxMetadata/CodeIntegrity.cat"), code_integrity).unwrap();
+
+        let mut axct = [0u8; 32];
+        axct.copy_from_slice(&Sha256::digest(content_types));
+        let mut axbm = [0u8; 32];
+        axbm.copy_from_slice(&Sha256::digest(bm.as_bytes()));
+        let mut axci = [0u8; 32];
+        axci.copy_from_slice(&Sha256::digest(code_integrity));
+
+        let p7x = build_p7x(
+            &[(*b"AXCT", axct), (*b"AXBM", axbm), (*b"AXCI", axci)],
+            leaf_der,
+            leaf_key,
+            extra_certs,
+        );
+        fs::write(stage_dir.join("AppxSignature.p7x"), p7x).unwrap();
+    }
+
+    pub(crate) fn zip_dir(src_dir: &Path, zip_path: &Path, extra_entries: &[(&str, &[u8])]) {
+        let f = fs::File::create(zip_path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+
+        fn add_rec(root: &Path, dir: &Path, zw: &mut ZipWriter<fs::File>, opts: SimpleFileOptions) {
+            let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                if p.is_dir() {
+                    add_rec(root, &p, zw, opts);
+                } else {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    zw.start_file(rel, opts).unwrap();
+                    zw.write_all(&fs::read(&p).unwrap()).unwrap();
+                }
+            }
+        }
+        add_rec(src_dir, src_dir, &mut zw, opts);
+        for (name, data) in extra_entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use super::*;
+    use x509_cert::ext::pkix::KeyUsages;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aio-auth-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn valid_chain_and_signed_stage_pass() {
+        let d = tmp_dir("valid");
+        let pki = make_valid_pki("5BD5593D-A41B-4F89-884E-B4F3E0FBAA75");
+        let pub_dn = "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75";
+        build_signed_stage_dir(
+            &d,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &pki.leaf_der,
+            &pki.leaf_key,
+            &[&pki.ica_der],
+            &[("AMPLibraryAgent.exe", b"stub-agent-exe")],
+        );
+        let msg = verify_unpacked_msix(&d, pub_dn, &pki.root_der).expect("valid package must pass");
+        assert!(msg.contains("Authenticode OK"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn f1_rejects_extra_unsigned_and_percent_encoded_files() {
+        let d = tmp_dir("f1-extra");
+        let pki = make_valid_pki("5BD5593D-A41B-4F89-884E-B4F3E0FBAA75");
+        let pub_dn = "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75";
+        build_signed_stage_dir(
+            &d,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &pki.leaf_der,
+            &pki.leaf_key,
+            &[&pki.ica_der],
+            &[("AMPLibraryAgent.exe", b"stub-agent-exe")],
+        );
+        // Drop an unsigned percent-encoded DLL not listed in AppxBlockMap.xml.
+        fs::write(d.join("evil.%64ll"), b"rogue-dll").unwrap();
+        let err = verify_unpacked_msix(&d, pub_dn, &pki.root_der).unwrap_err();
+        assert!(err.contains("unsigned extra file"), "unexpected err: {err}");
+
+        // Also verify codehash_dir catches the percent-encoded DLL (cannot match known-build.txt).
+        let ch = crate::pe::codehash_dir(&d).unwrap();
+        assert!(ch.contains("evil.%64ll"), "codehash_dir must include percent-encoded DLL: {ch}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn f3_rejects_empty_or_mismatched_expected_publisher() {
+        let d = tmp_dir("f3-pub");
+        let pki = make_valid_pki("OTHER-PUBLISHER");
+        build_signed_stage_dir(
+            &d,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            "CN=OTHER-PUBLISHER",
+            &pki.leaf_der,
+            &pki.leaf_key,
+            &[&pki.ica_der],
+            &[("AMPLibraryAgent.exe", b"stub")],
+        );
+        let err_empty = verify_unpacked_msix(&d, "", &pki.root_der).unwrap_err();
+        assert!(err_empty.contains("must not be empty"), "unexpected err: {err_empty}");
+
+        let err_wrong = verify_unpacked_msix(
+            &d,
+            "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75",
+            &pki.root_der,
+        )
+        .unwrap_err();
+        assert!(err_wrong.contains("publisher mismatch"), "unexpected err: {err_wrong}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn f4_rejects_non_ca_issuer_missing_key_cert_sign_pathlen_and_wrong_eku() {
+        let root_key = key_from_byte(10);
+        let root_der = make_cert(
+            &CertOpts {
+                serial: 1,
+                subject_cn: "Test Root CA",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "400101000000Z",
+                basic_constraints: Some((true, None)),
+                key_usages: Some(vec![KeyUsages::KeyCertSign]),
+                eku_oids: None,
+            },
+            &root_key,
+            &root_key,
+        );
+        let pub_dn = "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75";
+        let leaf_cn = "5BD5593D-A41B-4F89-884E-B4F3E0FBAA75";
+
+        // Case 1: End-entity CA:FALSE serverAuth cert acts as rogue issuer.
+        let rogue_ee_key = key_from_byte(11);
+        let rogue_ee_der = make_cert(
+            &CertOpts {
+                serial: 2,
+                subject_cn: "fe3.example.com",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "300101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&["1.3.6.1.5.5.7.3.1"]), // serverAuth
+            },
+            &rogue_ee_key,
+            &root_key,
+        );
+        let forged_leaf_key = key_from_byte(12);
+        let forged_leaf_der = make_cert(
+            &CertOpts {
+                serial: 3,
+                subject_cn: leaf_cn,
+                issuer_cn: "fe3.example.com",
+                not_before: "240101000000Z",
+                not_after: "280101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&[OID_KP_CODE_SIGNING]),
+            },
+            &forged_leaf_key,
+            &rogue_ee_key,
+        );
+        let d1 = tmp_dir("f4-cafalse");
+        build_signed_stage_dir(
+            &d1,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &forged_leaf_der,
+            &forged_leaf_key,
+            &[&rogue_ee_der],
+            &[("AMPLibraryAgent.exe", b"stub")],
+        );
+        let err1 = verify_unpacked_msix(&d1, pub_dn, &root_der).unwrap_err();
+        assert!(err1.contains("cA=false"), "expected cA=false error, got: {err1}");
+        let _ = fs::remove_dir_all(&d1);
+
+        // Case 2: CA:TRUE issuer missing keyCertSign.
+        let noks_key = key_from_byte(13);
+        let noks_der = make_cert(
+            &CertOpts {
+                serial: 4,
+                subject_cn: "NoKeyCertSign CA",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "300101000000Z",
+                basic_constraints: Some((true, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: None,
+            },
+            &noks_key,
+            &root_key,
+        );
+        let leaf2_key = key_from_byte(14);
+        let leaf2_der = make_cert(
+            &CertOpts {
+                serial: 5,
+                subject_cn: leaf_cn,
+                issuer_cn: "NoKeyCertSign CA",
+                not_before: "240101000000Z",
+                not_after: "280101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&[OID_KP_CODE_SIGNING]),
+            },
+            &leaf2_key,
+            &noks_key,
+        );
+        let d2 = tmp_dir("f4-noks");
+        build_signed_stage_dir(
+            &d2,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &leaf2_der,
+            &leaf2_key,
+            &[&noks_der],
+            &[("AMPLibraryAgent.exe", b"stub")],
+        );
+        let err2 = verify_unpacked_msix(&d2, pub_dn, &root_der).unwrap_err();
+        assert!(err2.contains("keyCertSign"), "expected keyCertSign error, got: {err2}");
+        let _ = fs::remove_dir_all(&d2);
+
+        // Case 3: pathLenConstraint=0 violated by a sub-CA.
+        let top_ica_key = key_from_byte(15);
+        let top_ica_der = make_cert(
+            &CertOpts {
+                serial: 6,
+                subject_cn: "PathLen0 CA",
+                issuer_cn: "Test Root CA",
+                not_before: "200101000000Z",
+                not_after: "300101000000Z",
+                basic_constraints: Some((true, Some(0))),
+                key_usages: Some(vec![KeyUsages::KeyCertSign]),
+                eku_oids: None,
+            },
+            &top_ica_key,
+            &root_key,
+        );
+        let sub_ica_key = key_from_byte(16);
+        let sub_ica_der = make_cert(
+            &CertOpts {
+                serial: 7,
+                subject_cn: "Sub CA",
+                issuer_cn: "PathLen0 CA",
+                not_before: "200101000000Z",
+                not_after: "300101000000Z",
+                basic_constraints: Some((true, Some(0))),
+                key_usages: Some(vec![KeyUsages::KeyCertSign]),
+                eku_oids: None,
+            },
+            &sub_ica_key,
+            &top_ica_key,
+        );
+        let leaf3_key = key_from_byte(17);
+        let leaf3_der = make_cert(
+            &CertOpts {
+                serial: 8,
+                subject_cn: leaf_cn,
+                issuer_cn: "Sub CA",
+                not_before: "240101000000Z",
+                not_after: "280101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&[OID_KP_CODE_SIGNING]),
+            },
+            &leaf3_key,
+            &sub_ica_key,
+        );
+        let d3 = tmp_dir("f4-pathlen");
+        build_signed_stage_dir(
+            &d3,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &leaf3_der,
+            &leaf3_key,
+            &[&sub_ica_der, &top_ica_der],
+            &[("AMPLibraryAgent.exe", b"stub")],
+        );
+        let err3 = verify_unpacked_msix(&d3, pub_dn, &root_der).unwrap_err();
+        assert!(err3.contains("pathLenConstraint"), "expected pathLenConstraint error, got: {err3}");
+        let _ = fs::remove_dir_all(&d3);
+
+        // Case 4: Leaf has serverAuth EKU instead of codeSigning.
+        let pki = make_valid_pki(leaf_cn);
+        let tls_leaf_key = key_from_byte(18);
+        let tls_leaf_der = make_cert(
+            &CertOpts {
+                serial: 9,
+                subject_cn: leaf_cn,
+                issuer_cn: "Test Store PCA",
+                not_before: "240101000000Z",
+                not_after: "280101000000Z",
+                basic_constraints: Some((false, None)),
+                key_usages: Some(vec![KeyUsages::DigitalSignature]),
+                eku_oids: Some(&["1.3.6.1.5.5.7.3.1"]),
+            },
+            &tls_leaf_key,
+            &pki.ica_key,
+        );
+        let d4 = tmp_dir("f4-eku");
+        build_signed_stage_dir(
+            &d4,
+            "1.1792.39942.0",
+            "AppleInc.AppleMusicWin",
+            pub_dn,
+            &tls_leaf_der,
+            &tls_leaf_key,
+            &[&pki.ica_der],
+            &[("AMPLibraryAgent.exe", b"stub")],
+        );
+        let err4 = verify_unpacked_msix(&d4, pub_dn, &pki.root_der).unwrap_err();
+        assert!(err4.contains("codeSigning"), "expected codeSigning EKU error, got: {err4}");
+        let _ = fs::remove_dir_all(&d4);
+    }
 }
