@@ -6,6 +6,7 @@
 *.cer
 *.crt
 *.pem
+*.nupkg
 
 # Compiled binaries and build artifacts
 *.dll
@@ -16,6 +17,11 @@
 *.a
 *.def
 *.AppImage
+*.flatpak
+*.pkg.tar.*
+.flatpak-builder/
+packaging/aur/src/
+packaging/aur/pkg/
 build/
 dist/
 out/

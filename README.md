@@ -13,6 +13,43 @@ Package **unmodified** upstream `wine-engine-for-apple-music` and `sidra` into a
 - **Guided first-run setup (no proprietary files redistributed):** a static Rust helper (`aio-setup`) and Electron wizard fetch, hash-verify, and Authenticode-verify the user's own official Apple Music for Windows MSIX package, Microsoft VC++ 2022 runtime, and Apple Root CA into an app-owned XDG Wine prefix on first launch.
 - **Safe out-of-the-box audio defaults:** automatically enables upstream `AM_AUDIO_RATE=track` on multi-rate PipeWire systems while staying safely off on fixed-48 kHz PipeWire or PulseAudio, with an in-app settings view (`--settings`) and startup recovery view (`--recover`).
 
+## Quickstart
+
+### Build an AppImage
+
+Prerequisites: `git`, `docker`, `cargo` / `rustc`, `node` 24, `curl`, `python3`, and `binutils` (`readelf`). No host Wine installation is required.
+
+```sh
+git clone --recurse-submodules https://github.com/3zerevelt/apple-music-wine-engine-aio.git
+cd apple-music-wine-engine-aio
+
+# 1. Build the LGPL engine in containers (Debian 12 libampulse + Ubuntu 24.04 Wine SDK PE shims)
+docker build -f containers/engine-builder.Containerfile --target elf-builder -t aio-elf-builder .
+docker build -f containers/engine-builder.Containerfile --target pe-builder -t aio-pe-builder .
+mkdir -p build/elf .cache/wine-engine
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/workspace" -w /workspace \
+  aio-elf-builder scripts/build-engine.sh --libampulse-only /workspace/build/elf/libampulse.so --max-glibc 2.36
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/workspace" -w /workspace \
+  aio-pe-builder scripts/build-engine.sh --cache-dir /workspace/.cache/wine-engine --libampulse /workspace/build/elf/libampulse.so --max-glibc 2.36
+
+# 2. Fetch & strip bundled Wine, build aio-setup, and assemble the AppImage
+bash scripts/build-wine.sh
+bash scripts/build-setup.sh
+bash scripts/build-appimage.sh --version 0.1.0-dev
+```
+
+### Run & First-Time Setup
+
+```sh
+./dist/appimage/AppleMusicWineEngineAIO-*.AppImage
+```
+
+- **First launch:** the guided wizard downloads and cryptographically verifies Apple Music for Windows, VC++ 2022, and the Apple Root CA into `~/.local/share/apple-music-wine-engine-aio/prefix/` (or accepts a local `.msix`/`.msixbundle`), then opens Apple's native Apple ID + 2FA sign-in.
+- **Web UI sign-in:** once Sidra opens, sign in on the Apple Music web view as well (the audio engine and web UI keep separate sessions).
+- **Useful flags:** `--settings` (audio / PipeWire sample-rate matching), `--recover` (diagnostics and repair), `--signin` (re-authenticate the audio engine), `--status`, `--audio-probe`.
+
+For offline verification tests, static `musl` release builds, AUR, Nix, and CI workflows, see [docs/packaging.md](docs/packaging.md).
+
 ## Current Progress
 
 - [x] **Prebuilt LGPL engine pipeline:** reproducible two-stage container build (`Debian 12` `libampulse.so` `glibc <= 2.36` + `Ubuntu 24.04` Wine SDK PE shims/wrapper) from unmodified `upstream/wine-engine`.
@@ -40,4 +77,4 @@ Package **unmodified** upstream `wine-engine-for-apple-music` and `sidra` into a
 
 - Proprietary Apple and Microsoft binaries (`.msix`, `.msixbundle`, `vcrun2022`, NuGet `.winmd` metadata) are **never** committed or attached to releases.
 - FairPlay DRM, decryption, and Apple ID auth remain entirely inside Apple's own unmodified Windows binaries.
-- See [NOTICE.md](NOTICE.md) for upstream attributions and licenses. First-party packaging and setup code is licensed under **LGPL-2.1-or-later**.
+- See [NOTICE.md](NOTICE.md) for upstream attributions and licenses. First-party packaging and setup code is licensed under **[LGPL-2.1-or-later](LICENSE)**.

@@ -16,7 +16,7 @@ Apple Music Wine Engine AIO is an unofficial community all-in-one packaging proj
 
 ## First-Party Packaging & Setup Code (`tools/aio-setup/`, `packaging/`, `scripts/`, `containers/`, `docs/`)
 
-Licensed under **LGPL-2.1-or-later** to stay compatible with `upstream/wine-engine`. `tools/aio-setup` additionally links permissively licensed Rust crates (MIT / Apache-2.0 / ISC / MPL-2.0 - see `tools/aio-setup/Cargo.lock`).
+Licensed under **LGPL-2.1-or-later** (see `LICENSE`) to stay compatible with `upstream/wine-engine`. `tools/aio-setup` additionally links permissively licensed Rust crates (MIT / Apache-2.0 / ISC / MPL-2.0 - see `tools/aio-setup/Cargo.lock`).
 
 ## Bundled Open-Source Runtime Components (Release Artifacts Only; Not Committed to Git)
 

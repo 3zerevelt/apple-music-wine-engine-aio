@@ -127,7 +127,7 @@ jobs:
           retention-days: 14
 
   build-wine:
-    name: Assemble Bundled WoW64 Wine Runtime (W2-A)
+    name: Assemble Bundled WoW64 Wine Runtime
     runs-on: ubuntu-24.04
     permissions:
       contents: read
