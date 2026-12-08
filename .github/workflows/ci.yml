@@ -332,7 +332,7 @@ jobs:
 
       - name: Type-check Sidra
         working-directory: upstream/sidra
-        # Note: tsconfig.test.json currently fails upstream at test/agentRetry.test.ts:273 (TS2339) on sidra@28826bc.
+        # Note: tsconfig.test.json currently fails upstream at test/agentRetry.test.ts:273 (TS2339) on sidra@afc630a.
         run: npx tsc --noEmit
 
       - name: Run Sidra unit tests

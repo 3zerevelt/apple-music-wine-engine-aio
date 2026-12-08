@@ -4,14 +4,14 @@
     "wine_engine": {
       "repo": "Terrails/wine-engine-for-apple-music",
       "branch": "main",
-      "commit": "5c9742b00c7420a87ea95b2db39281544ec22c8d",
+      "commit": "15246e3aacc6217b6d827fff6c1e72eac1fee13d",
       "license": "LGPL-2.1-or-later",
       "tracking_issues": []
     },
     "sidra": {
       "repo": "Terrails/sidra",
       "branch": "wine-engine",
-      "commit": "28826bc7413452ba031f4edd4388f17f8568d67f",
+      "commit": "afc630a510445a40968a8643e767077a85042c98",
       "license": "BlueOak-1.0.0"
     }
   },

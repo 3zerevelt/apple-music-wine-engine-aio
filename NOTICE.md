@@ -7,12 +7,12 @@ Apple Music Wine Engine AIO is an unofficial community all-in-one packaging proj
 1. **`upstream/wine-engine`** - [Terrails/wine-engine-for-apple-music](https://github.com/Terrails/wine-engine-for-apple-music)
    - Author: Filip (`Terrails`)
    - License: **LGPL-2.1-or-later** (see `upstream/wine-engine/LICENSE`)
-   - Pinned at `5c9742b` (`main`).
+   - Pinned at `15246e3` (`main`).
 
 2. **`upstream/sidra`** - [Terrails/sidra](https://github.com/Terrails/sidra) (`wine-engine` branch), forked from [wimpysworld/sidra](https://github.com/wimpysworld/sidra)
    - Authors: Martin Wimpress, Sidra contributors, and Filip (`Terrails`)
    - License: **Blue Oak Model License 1.0.0** (see `upstream/sidra/LICENSE`)
-   - Pinned at `28826bc` (`wine-engine`).
+   - Pinned at `afc630a` (`wine-engine`).
 
 ## First-Party Packaging & Setup Code (`tools/aio-setup/`, `packaging/`, `scripts/`, `containers/`, `docs/`)
 
