@@ -752,5 +752,67 @@ esac
             )
 
 
+class BuildEnginePythonVenvTests(unittest.TestCase):
+    def test_am_python_preserves_venv_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            stub_bin = base / "bin"
+            stub_bin.mkdir()
+            for tool in ("winegcc", "widl"):
+                _make_executable(stub_bin / tool, "#!/bin/sh\nexit 0\n")
+            # Symlink only the pre-AM_PYTHON required tools (omit curl so build-engine.sh
+            # exits deterministically right after AM_PYTHON succeeds, with zero network/build).
+            for tool in ("git", "tar", "make", "sha256sum", "python3", "realpath", "dirname", "readlink"):
+                src = shutil.which(tool)
+                self.assertIsNotNone(src, f"required host tool {tool} missing")
+                (stub_bin / tool).symlink_to(src)
+            fake_so = base / "libampulse.so"
+            fake_so.write_bytes(b"")
+            # Symlink target behaves like /usr/bin/python3.12: only succeeds if invoked via symlink path.
+            real_py = base / "system-python"
+            _make_executable(
+                real_py,
+                "#!/bin/sh\n"
+                'case "$0" in\n'
+                '  */venv/bin/python) exit 0 ;;\n'
+                '  *) exit 1 ;;\n'
+                "esac\n",
+            )
+            venv_bin = base / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            venv_py = venv_bin / "python"
+            venv_py.symlink_to(real_py)
+            bash_bin = shutil.which("bash")
+            self.assertIsNotNone(bash_bin)
+            for am_py in ("./venv/bin/python", str(venv_py)):
+                env = {
+                    **os.environ,
+                    "PATH": str(stub_bin),
+                    "AM_PYTHON": am_py,
+                }
+                proc = subprocess.run(
+                    [
+                        bash_bin,
+                        str(ROOT / "scripts/build-engine.sh"),
+                        "--libampulse",
+                        str(fake_so),
+                        "--out-dir",
+                        str(base / "out"),
+                        "--stage-dir",
+                        str(base / "stage"),
+                        "--cache-dir",
+                        str(base / "cache"),
+                        "--no-tarball",
+                    ],
+                    cwd=base,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotIn("cannot import dnfile/pefile", proc.stderr)
+                self.assertIn("missing required tool for amshim metadata: curl", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

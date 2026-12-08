@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -293,6 +294,20 @@ pub fn classify_audio(
 const AUDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_PROBE_STDOUT_BYTES: u64 = 256 * 1024;
 
+fn kill_process_group(child: &mut std::process::Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        if pid > 0 {
+            // Child was spawned with process_group(0), so -pid targets the child and any
+            // descendants (e.g. dash -> sleep) that inherited the stdout pipe write end.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub(crate) fn run_capture_with_timeout(
     cmd: &str,
     args: &[&str],
@@ -304,6 +319,7 @@ pub(crate) fn run_capture_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
 
@@ -322,15 +338,13 @@ pub(crate) fn run_capture_with_timeout(
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if is_cancelled() || Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 break None;
             }
         }
@@ -419,14 +433,18 @@ mod tests {
 
     #[test]
     fn f10_audio_probe_times_out_wedged_command_and_handles_large_output() {
-        let start = Instant::now();
-        let res = run_capture_with_timeout("sh", &["-c", "sleep 30"], Duration::from_millis(250));
-        assert!(res.is_none(), "wedged probe must return None");
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "wedged probe took too long: {:?}",
-            start.elapsed()
-        );
+        // `; true` prevents bash from exec-optimizing away the subshell, matching dash
+        // on Debian/Ubuntu where a forked descendant inherits the stdout pipe write fd.
+        for script in ["sleep 30", "sleep 30; true"] {
+            let start = Instant::now();
+            let res = run_capture_with_timeout("sh", &["-c", script], Duration::from_millis(250));
+            assert!(res.is_none(), "wedged probe ({script}) must return None");
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "wedged probe ({script}) took too long: {:?}",
+                start.elapsed()
+            );
+        }
 
         // Output larger than the 64 KiB Linux pipe buffer must not deadlock.
         let big = run_capture_with_timeout(

@@ -344,7 +344,7 @@ jobs:
           test -f result/share/licenses/apple-music-wine-engine-aio/LICENSE
           test -f result/share/licenses/apple-music-wine-engine-aio/NOTICE.md
           EXPECTED_WINE_VER="$(python3 -c 'import json; print(json.load(open("versions.json"))["runtime_wine"]["version"])')"
-          WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+          WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^()+?{|\\$]/\\&/g')"
           INFO="$(./result/bin/apple-music-wine-engine-aio --bundle-info)"
           printf '%s\n' "$INFO"
           grep -qE "^wine_version=wine-${WINE_VER_ESC}([^0-9]|$)" <<<"$INFO" || {

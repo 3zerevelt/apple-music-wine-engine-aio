@@ -220,7 +220,9 @@ PYTHON_BIN="${AM_PYTHON:-}"
 if [ -z "$LIBAMPULSE_ONLY_OUT" ] && [ "$SKIP_AMSHIM" -eq 0 ]; then
     if [ -n "$PYTHON_BIN" ]; then
         case "$PYTHON_BIN" in
-            */*) PYTHON_BIN="$(abs_path "$PYTHON_BIN")" ;;
+            # Preserve symlinks so Python virtualenvs (e.g. /opt/am-venv/bin/python -> /usr/bin/python3.12)
+            # keep resolving pyvenv.cfg via argv[0] rather than dereferencing to system Python.
+            */*) PYTHON_BIN="$(realpath -s -m -- "$PYTHON_BIN")" ;;
         esac
         "$PYTHON_BIN" -I -c 'import dnfile, pefile' 2>/dev/null ||
             die "AM_PYTHON=$PYTHON_BIN cannot import dnfile/pefile"

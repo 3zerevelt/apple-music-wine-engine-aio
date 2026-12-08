@@ -153,7 +153,7 @@ if [ -z "$EXPECTED_WINE_VER" ]; then
     echo "error: missing runtime_wine.version in $APP_DIR/resources/versions.json" >&2
     exit 1
 fi
-WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^()+?{|\\$]/\\&/g')"
 
 INFO_RC=0
 INFO="$("$APP_DIR/apple-music-wine-engine-aio" --bundle-info 2>&1)" || INFO_RC=$?
@@ -491,7 +491,7 @@ if [ -z "$EXPECTED_WINE_VER" ]; then
     echo "error: missing runtime_wine.version in installed resources/versions.json" >&2
     exit 1
 fi
-WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^$()+?{|\\]/\\&/g')"
+WINE_VER_ESC="$(printf '%s' "$EXPECTED_WINE_VER" | sed 's/[.[\*^()+?{|\\$]/\\&/g')"
 
 INFO_RC=0
 INFO="$(/usr/bin/apple-music-wine-engine-aio --bundle-info 2>&1)" || INFO_RC=$?
