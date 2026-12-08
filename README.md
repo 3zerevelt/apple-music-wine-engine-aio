@@ -48,6 +48,20 @@ bash scripts/build-appimage.sh --version 0.1.0-dev
 - **Web UI sign-in:** once Sidra opens, sign in on the Apple Music web view as well (the audio engine and web UI keep separate sessions).
 - **Useful flags:** `--settings` (audio / PipeWire sample-rate matching), `--recover` (diagnostics and repair), `--signin` (re-authenticate the audio engine), `--status`, `--audio-probe`.
 
+### Storage & Footprint
+
+All runtime state lives under standard XDG directories (nothing is written outside them or inside the AppImage):
+
+| Path | Contents | Typical Size |
+|---|---|---|
+| `AppleMusicWineEngineAIO-*.AppImage` | Bundled Sidra UI, CastLabs Electron, LGPL shims, stripped WoW64 Wine, `aio-setup` | ~290 MiB |
+| `~/.local/share/apple-music-wine-engine-aio/prefix/` | Sandboxed Wine prefix (no `Z:` drive), Apple Music app, VC++ 2022, AuthKit session, stream cache | ~1.5 GiB |
+| `~/.config/apple-music-wine-engine-aio/` | Electron web UI profile (`profile/`) and audio settings (`settings.json`) | ~80 MiB |
+| `~/.cache/apple-music-wine-engine-aio/` | Rotated engine logs (`logs/`), wizard profile (`setup-profile/`), and verified root CAs (`certs/`) | ~10 MiB steady (~880 MiB peak during setup) |
+
+- **Automatic setup-cache cleanup (and side effect):** after setup or repair succeeds, `aio-setup` removes the temporary installer downloads (`downloads/`, ~436 MiB) and unpacked MSIX staging tree (`msix/`, ~445 MiB) from `~/.cache/apple-music-wine-engine-aio/`. As a result, running **Repair / Re-Install Engine** (`--settings` / `--recover`) later will re-download Apple Music and VC++ 2022 from Microsoft's servers unless you supply a local `.msix`/`.msixbundle` file. (If setup fails mid-way, cached downloads are kept so **Retry** can resume without re-downloading.)
+- **Clean uninstall:** remove the AppImage and the three `apple-music-wine-engine-aio` XDG directories above.
+
 For offline verification tests, static `musl` release builds, AUR, Nix, and CI workflows, see [docs/packaging.md](docs/packaging.md).
 
 ## Current Progress

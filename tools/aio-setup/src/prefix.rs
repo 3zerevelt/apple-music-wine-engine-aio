@@ -951,6 +951,8 @@ pub fn run_bootstrap(
         let _ = fs::remove_dir_all(&app_old);
     }
 
+    cleanup_bootstrap_cache(&paths.cache_dir, local_msix, reporter);
+
     clear_startup_status(paths);
     let mut cfg = read_settings(paths);
     let pinned_version = &versions.runtime_deps.apple_music.version;
@@ -972,6 +974,56 @@ pub fn run_bootstrap(
         reporter.done(&val);
     }
     Ok(status)
+}
+
+/// Prune temporary downloaded installers and unpacked MSIX staging data after a
+/// successful bootstrap/repair so `~/.cache/apple-music-wine-engine-aio/` does not retain
+/// ~880 MiB of redundant archives. Preserves any user-supplied `local_msix` as well as
+/// `logs/`, `certs/`, and `setup-profile/`.
+fn cleanup_bootstrap_cache(cache_dir: &Path, local_msix: Option<&Path>, reporter: Reporter) {
+    let mut cleaned = false;
+
+    let msix_dir = cache_dir.join("msix");
+    if msix_dir.exists() && fs::remove_dir_all(&msix_dir).is_ok() {
+        cleaned = true;
+    }
+
+    let downloads_dir = cache_dir.join("downloads");
+    if downloads_dir.is_dir() {
+        let keep_canon = local_msix.and_then(|p| fs::canonicalize(p).ok());
+        let mut kept_any = false;
+        if let Ok(entries) = fs::read_dir(&downloads_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_local = local_msix.is_some_and(|p| p == path)
+                    || keep_canon
+                        .as_ref()
+                        .is_some_and(|k| fs::canonicalize(&path).ok().as_ref() == Some(k));
+                if is_local {
+                    kept_any = true;
+                    continue;
+                }
+                let is_real_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                let removed = if is_real_dir {
+                    fs::remove_dir_all(&path).is_ok()
+                } else {
+                    fs::remove_file(&path).is_ok()
+                };
+                if removed {
+                    cleaned = true;
+                } else {
+                    kept_any = true;
+                }
+            }
+        }
+        if !kept_any {
+            let _ = fs::remove_dir(&downloads_dir);
+        }
+    }
+
+    if cleaned {
+        reporter.info("cleaned temporary installer downloads and MSIX staging cache");
+    }
 }
 
 /// Fast, non-interactive shim refresh when an AppImage upgrade updates `resources/engine/`.
@@ -1514,6 +1566,57 @@ mod tests {
             internal_meta.file_type().is_symlink(),
             "internal prefix symlink must stay intact"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_bootstrap_cache_prunes_installers_and_staging_but_keeps_local_msix_and_logs() {
+        let d = tmp_dir("cleanup-cache");
+        let cache = d.join("cache");
+        fs::create_dir_all(cache.join("msix/1.1792.39942.0")).unwrap();
+        fs::write(cache.join("msix/1.1792.39942.0/dummy"), b"stage").unwrap();
+        fs::write(cache.join("msix/1.1792.39942.0.complete"), b"ok").unwrap();
+        fs::create_dir_all(cache.join("downloads")).unwrap();
+        fs::write(cache.join("downloads/AppleMusicWin_1.1792.39942.0.msixbundle"), b"msix").unwrap();
+        fs::write(cache.join("downloads/VC_redist.x64-14.52.37029.0.exe"), b"vc").unwrap();
+        fs::create_dir_all(cache.join("logs")).unwrap();
+        fs::write(cache.join("logs/amd.log"), b"log").unwrap();
+        fs::create_dir_all(cache.join("certs")).unwrap();
+        fs::write(cache.join("certs/ca.cer"), b"cert").unwrap();
+        fs::create_dir_all(cache.join("setup-profile")).unwrap();
+        fs::write(cache.join("setup-profile/state"), b"ui").unwrap();
+
+        // Case 1: normal download (local_msix = None) prunes both msix/ and downloads/.
+        cleanup_bootstrap_cache(&cache, None, Reporter::new(false));
+        assert!(!cache.join("msix").exists());
+        assert!(!cache.join("downloads").exists());
+        assert!(cache.join("logs/amd.log").is_file());
+        assert!(cache.join("certs/ca.cer").is_file());
+        assert!(cache.join("setup-profile/state").is_file());
+
+        // Case 2: user-supplied local_msix placed inside downloads/ is preserved while
+        // VC_redist and msix/ staging are still cleaned up.
+        fs::create_dir_all(cache.join("msix/1.1792.39942.0")).unwrap();
+        fs::create_dir_all(cache.join("downloads")).unwrap();
+        let user_bundle = cache.join("downloads/user-copy.msixbundle");
+        fs::write(&user_bundle, b"user-msix").unwrap();
+        fs::write(cache.join("downloads/VC_redist.x64-14.52.37029.0.exe"), b"vc").unwrap();
+        cleanup_bootstrap_cache(&cache, Some(&user_bundle), Reporter::new(false));
+        assert!(!cache.join("msix").exists());
+        assert!(user_bundle.is_file(), "user-supplied local_msix must not be deleted");
+        assert!(!cache.join("downloads/VC_redist.x64-14.52.37029.0.exe").exists());
+
+        // Case 3: external local_msix outside cache_dir stays untouched while downloads/ is removed.
+        let external_bundle = d.join("external.msixbundle");
+        fs::write(&external_bundle, b"external").unwrap();
+        fs::create_dir_all(cache.join("msix/1.1792.39942.0")).unwrap();
+        fs::write(cache.join("downloads/VC_redist.x64-14.52.37029.0.exe"), b"vc").unwrap();
+        let _ = fs::remove_file(&user_bundle);
+        cleanup_bootstrap_cache(&cache, Some(&external_bundle), Reporter::new(false));
+        assert!(external_bundle.is_file());
+        assert!(!cache.join("msix").exists());
+        assert!(!cache.join("downloads").exists());
+
         let _ = fs::remove_dir_all(&d);
     }
 }
